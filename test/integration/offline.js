@@ -1447,6 +1447,16 @@ exports.run = async function run() {
 			assert.ok(!fakeLog().slice(logged).some(e => e.event === "idleCancel"), "omp's own work was not stopped");
 			await waitFor(() => posts.at(-1).type === "status" && posts.at(-1).state === "idle", "their turns to end");
 
+			// A message sent while omp reads a secret during its own work doesn't make that read go unasked.
+			await session.controller.send(steps({ background: { jobId: "bg_6", command: "make", after: 200, readDuring: { path: ".env", delay: 1500 } } }));
+			await waitFor(() => fakeLog().some(e => e.event === "ownReadStart" && e.jobId === "bg_6"), "omp to start reading .env");
+			session.panel.receive({ type: "send", text: "meanwhile", attachments: [] });
+			const envRead = await waitFor(() => posts.find(m => m.type === "approval" && m.toolName === "read"), "the read of .env to ask");
+			assert.match(envRead.warning, /reads a secret/);
+			session.panel.receive({ type: "respond", requestId: envRead.requestId, value: "Deny", label: "Denied" });
+			await waitFor(() => fakeLog().some(e => e.event === "text" && e.text === "meanwhile"), "the waiting message to go once omp is done");
+			await waitFor(() => posts.at(-1).type === "status" && posts.at(-1).state === "idle", "its turn to end");
+
 			// "Send now" doesn't wait for the background work.
 			await session.controller.send(steps({ background: { jobId: "bg_2", command: "sleep 600", after: 60_000 } }));
 			logged = fakeLog().length;

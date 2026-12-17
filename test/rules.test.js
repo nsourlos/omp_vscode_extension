@@ -176,3 +176,12 @@ test("Auto runs only what the rules can read plainly: a program spelled another 
 		assert.deepEqual(decide(command), { decision: "allow" }, command);
 	}
 });
+
+test("a quoted #, backticks and an unquoted here-document's commands don't get past Auto", () => {
+	assert.ok(dangerOf('echo "#"; rm -rf ~'), "a quoted # is no comment");
+	assert.ok(dangerOf("echo '#' && git push --force origin main"));
+	for (const command of ["`printf %s%s r m` -rf src", "echo `date`", "cat <<EOF\n$(rm -rf build)\nEOF"]) assert.equal(decide(command).decision, "ask", command);
+	for (const command of ['echo "a#b"', "ls # rm later", 'echo "$(date)"', "cat <<'EOF'\n$(rm -rf build)\nEOF", "cat <<EOF\nplain text\nEOF"]) {
+		assert.deepEqual(decide(command), { decision: "allow" }, command);
+	}
+});

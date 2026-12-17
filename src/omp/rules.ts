@@ -115,7 +115,8 @@ function shellText(command: string): string {
 		.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<$2$3")
 		.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, quoted => {
 			const inner = quoted.slice(1, -1);
-			if (/^[^\s<>|;&()\x60]+$/.test(inner)) return inner;
+			// Not one holding a #: without its quotes it would read as a comment, hiding the rest of the line.
+			if (/^[^\s<>|;&()\x60#]+$/.test(inner)) return inner;
 			const runs = quoted.startsWith('"') ? inner.match(/\$\([^)]*\)|\x60[^\x60]*\x60/g) : null;
 			return runs ? `'' ${runs.map(run => `; ${run.replace(/^\$\(|\)$|\x60/g, " ")} ;`).join(" ")}` : "''";
 		})
@@ -233,6 +234,10 @@ const LAUNCHERS = new Set(["timeout", "nohup", "env", "nice", "ionice", "stdbuf"
  * word): the rules read words as typed, so anything that may spell a program another way asks.
  */
 export function unreadableShell(command: string): string | undefined {
+	// With its end word unquoted (<<EOF, not <<'EOF'), a here-document runs the $(…) and backticks in it.
+	for (const match of command.matchAll(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n([\s\S]*?)\n\s*\2\s*(?=\n|$)/g)) {
+		if (match[1] === "" && /\$\(|\x60/.test(match[3])) return "its here-document runs commands ($(…) or backticks)";
+	}
 	const text = command.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<$2$3");
 	let quote: "'" | '"' | undefined;
 	let word = "";
@@ -249,6 +254,7 @@ export function unreadableShell(command: string): string | undefined {
 	};
 	for (let i = 0; i < text.length; i++) {
 		const c = text[i];
+		if (c === "\x60" && quote !== "'") return "it runs a command in backticks";
 		if (quote) {
 			if (c === quote) quote = undefined;
 			else if (quote === '"' && c === "\\") word += text[++i] ?? "";

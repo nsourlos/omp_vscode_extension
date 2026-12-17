@@ -228,7 +228,6 @@ export class Controller implements vscode.Disposable {
 		this.#stopRequested = false;
 		this.#lastNotice = undefined;
 		this.#runningCode.clear();
-		this.#runningTools.clear(); // a call a stopped turn left unfinished is no longer running
 		// omp may have just started work of its own (a background job reported back): its file says so, and
 		// the message then waits in the queue rather than showing as sent to an omp that refuses it.
 		const watch = now ? undefined : this.#background;
@@ -242,6 +241,9 @@ export class Controller implements vscode.Disposable {
 				return;
 			}
 		}
+		// The message goes now: a call a stopped turn left unfinished is no longer running. Not before
+		// knowing it goes: omp's own work may be running calls whose checks (a secret's read) need them.
+		this.#runningTools.clear();
 		attachments = await this.#withinTextBudget(attachments);
 		this.chat.post({ type: "user", text, attachments: attachments.map(chipOf), sentAt: Date.now() });
 		this.chat.post({ type: "status", state: "busy" });
