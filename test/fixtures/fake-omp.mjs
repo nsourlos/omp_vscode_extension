@@ -57,6 +57,11 @@ if (args[0] === "token") {
 	process.stderr.write("No credentials found\n");
 	process.exit(1);
 }
+// `omp --version`, as omp answers it.
+if (args[0] === "--version") {
+	process.stdout.write("omp/19.4.3\n");
+	process.exit(0);
+}
 const flag = name => {
 	const index = args.indexOf(name);
 	return index === -1 ? undefined : args[index + 1];

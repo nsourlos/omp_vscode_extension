@@ -1177,8 +1177,7 @@
 	// or with Shift+Tab in the input. Each tab starts in Always ask.
 	const MODES = [
 		{ id: "always-ask", label: "Always ask", hint: "Only reading runs on its own. Every file change and command asks." },
-		{ id: "ask-remember", label: "Ask and remember", hint: "Reading files asks too, and can remember a file or folder (this session or always). Every file change and command asks." },
-		{ id: "write", label: "Write", hint: "File changes run too, each still shown as a diff to accept. Commands and code ask." },
+		{ id: "ask-remember", label: "Ask and remember", hint: "Reading files asks too, and can remember a file (this session or always). Every file change and command asks." },
 		{ id: "auto", label: "Auto", hint: "Commands and code run too, except what the rules ask about (deleting, git push, cluster changes, Python that writes files…). File changes still show as a diff." },
 	];
 	let mode = "always-ask";

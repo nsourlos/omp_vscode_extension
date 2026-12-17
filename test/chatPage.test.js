@@ -1644,9 +1644,9 @@ test("the mode button next to Send shows the mode, picks another from its menu o
 
 	button.click();
 	const items = [...doc.querySelectorAll(".mode-menu .mode-item")];
-	assert.deepEqual(items.map(item => item.querySelector("strong").textContent), ["Always ask", "Ask and remember", "Write", "Auto"]);
+	assert.deepEqual(items.map(item => item.querySelector("strong").textContent), ["Always ask", "Ask and remember", "Auto"]);
 	assert.ok(items[0].classList.contains("current"));
-	items[3].click();
+	items[2].click();
 	assert.deepEqual(chat.posted.at(-1), { type: "setMode", mode: "auto" });
 	assert.equal(button.textContent, "Auto ▾");
 	assert.equal(button.dataset.mode, "auto");

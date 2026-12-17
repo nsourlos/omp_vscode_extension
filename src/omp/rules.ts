@@ -5,14 +5,16 @@
  * is caught by the rules for running other programs instead (`eval`, `sh -c`, `| sh`, `xargs`).
  */
 import { isAbsolute, resolve } from "node:path";
-import { SENSITIVE_FILE, SENSITIVE_FOLDER } from "./policy";
+import { MAYBE_SENSITIVE, SENSITIVE_FILE, SENSITIVE_FOLDER } from "./policy";
 
 export type RuleDecision = { decision: "allow" } | { decision: "ask"; reason: string; dangerous?: boolean };
 
+/** A path or a backslash a program name may be written with (/bin/rm, ./rm, \rm): still that program. */
+const PATH = String.raw`(?:\\|[^\s;&|()<>\x60'"]*\/)?`;
 /** Where a command starts its words: the start, a separator, a pipe, a subshell or command substitution, or a space. */
-const AT = String.raw`(?:^|[\s;&|(\x60])`;
+const AT = String.raw`(?:^|[\s;&|(\x60])${PATH}`;
 /** Where a command starts: the start, after a separator, a pipe, a subshell or command substitution. */
-const START = String.raw`(?:^|[;&|(\x60\n])\s*`;
+const START = String.raw`(?:^|[;&|(\x60\n])\s*${PATH}`;
 /** The rest of the same simple command (up to ; & | or a new line). */
 const SAME = String.raw`[^;&|\n]*`;
 
@@ -36,13 +38,23 @@ const DANGEROUS: Rule[] = [
 const ASK: Rule[] = [
 	// `install` only as a command of its own: "npm install" is the installs rule below.
 	{ pattern: new RegExp(String.raw`${AT}(rm|rmdir|unlink|shred|mv|cp|ln|truncate|dd|chmod|chown|chgrp|mkdir|touch|rsync)\b|${START}install\s`), reason: "deletes, moves, copies or changes files" },
-	{ pattern: /(^|[^0-9&<>-])>>?\s*(?!&|\/dev\/null\b)[^\s&|;]/, reason: "writes a file (>)" },
+	// Also 2>err.log and &>out.log; not 2>&1 (to another stream) or > /dev/null.
+	{ pattern: /(^|[^<>=-])(\d*|&)>>?\|?\s*(?!&\d|&-|\/dev\/null\b)[^\s&|;>]/, reason: "writes a file (>)" },
 	{ pattern: new RegExp(String.raw`${AT}tee\b`), reason: "writes a file (tee)" },
 	{ pattern: new RegExp(String.raw`${AT}(sed|perl)\b${SAME}\s(-[a-zA-Z]*i|--in-place)\b`), reason: "changes a file in place" },
 	{ pattern: new RegExp(String.raw`${AT}(patch|unzip|gunzip|bunzip2)\b|${AT}tar\b${SAME}(\s-?[a-zA-Z]*x|--extract)`), reason: "unpacks or patches files" },
 	{ pattern: new RegExp(String.raw`${AT}curl\b${SAME}\s(-[a-zA-Z]*[oO]\b|--output\b|--remote-name)|${AT}wget\b(?!${SAME}\s(-q?O\s*-|--output-document=-))`), reason: "downloads to a file" },
 	{
-		pattern: new RegExp(String.raw`${AT}git\b${SAME}\b(commit|push|pull|reset|checkout|switch|restore|merge|rebase|stash|clean|tag|am|apply|cherry-pick|revert|rm|mv|init|clone|worktree|submodule|gc|prune)\b|${AT}git\b${SAME}\bbranch\s+-[a-zA-Z]*[dDmMcC]\b`),
+		// Not git fetch: it only updates what is known of the remote. git config only reading a value
+		// (one name, or --get/--list) and git branch only listing don't ask either.
+		pattern: new RegExp(
+			String.raw`${AT}git\b${SAME}\b(commit|push|pull|reset|checkout|switch|restore|merge|rebase|stash|clean|tag|am|apply|cherry-pick|revert|rm|mv|init|clone|worktree|submodule|gc|prune|update-ref|symbolic-ref|notes|replace|filter-branch|filter-repo)\b` +
+				String.raw`|${AT}git\b${SAME}\blfs\s+(push|pull|fetch|install|uninstall|migrate|track|untrack|checkout|prune)\b` +
+				String.raw`|${AT}git\b${SAME}\bbranch\s+(-[a-zA-Z]*[dDmMcCfu]\b|--(delete|move|copy|force|set-upstream-to|unset-upstream|edit-description)\b|(-\S+\s+)*[^\s;&|-])` +
+				String.raw`|${AT}git\b${SAME}\bconfig\s+((-\S+\s+)*)(--(add|unset|unset-all|replace-all|rename-section|remove-section|edit)\b|-e\b|[^\s;&|-]\S*\s+[^\s;&|])` +
+				// Settings given on the command line, and the programs fetch and push may be told to run.
+				String.raw`|${AT}git\b${SAME}\s(-c\s|--config-env\b|--upload-pack\b|--receive-pack\b|--exec\b)`,
+		),
 		reason: "a git command that changes the repository",
 	},
 	{
@@ -61,10 +73,27 @@ const ASK: Rule[] = [
 	},
 	{ pattern: new RegExp(String.raw`${AT}(sudo|su|doas)\b`), reason: "runs as administrator" },
 	{
-		pattern: new RegExp(String.raw`${START}(eval|exec|xargs|source|\.)\s|${START}(bash|sh|zsh|fish)\s+-[a-zA-Z]*c\b|\|\s*(bash|sh|zsh|fish)\b|\|\s*(python3?|node)\s*($|[;&|)])`),
+		// Also after a launcher (timeout 60 bash -c …, nohup sh -c …, env eval …): any word before them.
+		pattern: new RegExp(String.raw`${AT}(eval|exec|xargs|source)\s|${START}\.\s|${AT}(bash|sh|zsh|fish|dash|ksh)\s+(-\S+\s+)*-[a-zA-Z]*c\b|\|\s*(bash|sh|zsh|fish)\b|\|\s*(python3?|node)\s*($|[;&|)])`),
 		reason: "runs a command the rules can't read",
 	},
 	{ pattern: new RegExp(String.raw`${AT}find\b${SAME}\s-(exec|execdir|ok|okdir|delete)\b`), reason: "find that runs or deletes" },
+	// Code fed to an interpreter on its input: piped in (curl … | python3 -), or from a file (python3 < x.py).
+	{
+		pattern: new RegExp(String.raw`\|\s*(python3?(\.\d+)?|node|ruby|perl|php)((\s+-[a-zA-Z]*)*)(\s+-)?\s*($|[;&|)])|${AT}(python3?(\.\d+)?|node|ruby|perl|php|bash|sh|zsh|fish)\b${SAME}\s<\s*[^<\s]`),
+		reason: "feeds code to an interpreter that the rules can't check",
+	},
+	// Writes hidden in a quoted one-liner: awk printing to a file or running a command, sed's w and e commands.
+	{
+		// awk: system(), print > file, print | "cmd", "cmd" | getline; a comparison (NR > 1) is fine.
+		pattern: new RegExp(
+			String.raw`${AT}[gmn]?awk\b[^;&|\n]*('[^']*(system\s*\(|\bprintf?\b[^;}']*>|\|\s*"|"\s*\|\s*getline)[^']*'|"(?:[^"\\]|\\.)*(system\s*\(|\bprintf?\b[^;}"]*>)(?:[^"\\]|\\.)*")` +
+				String.raw`|${AT}sed\b[^;&|\n]*(['"])[^'"]*(\/[gpIiM0-9]*[we](?=\s|\4)|(^|[;{\s'"])[wWe]\s+\S)[^'"]*\4`,
+		),
+		reason: "writes files or runs commands from awk or sed",
+		raw: true,
+	},
+	{ pattern: new RegExp(String.raw`${AT}(perl|ruby|php)\b${SAME}\s-[a-zA-Z]*[eErR]\b`), reason: "runs Perl, Ruby or PHP code the rules can't check" },
 	{
 		pattern: new RegExp(String.raw`${AT}(curl|wget|http|https)\b${SAME}(\s-X\s*(POST|PUT|PATCH|DELETE)\b|\s--request\s+(POST|PUT|PATCH|DELETE)\b|\s(-d|--data\S*|-F|--form|-T|--upload-file|--json)\b|\s--post-(data|file)\b)`, "i"),
 		reason: "sends data to a server (POST, PUT, DELETE…)",
@@ -76,11 +105,20 @@ const ASK: Rule[] = [
 	},
 ];
 
-/** The command as the shell rules read it: comments, here-document bodies and quoted text left out. */
+/**
+ * The command as the shell rules read it: comments and here-document bodies left out, and quoted text
+ * too, except a quoted single word (`"rm"`, `"--force"`, `"$HOME"`), which is read without its quotes,
+ * and what a double-quoted string runs (`"$(rm x)"`), which is read as a command.
+ */
 function shellText(command: string): string {
 	return command
 		.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<$2$3")
-		.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+		.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, quoted => {
+			const inner = quoted.slice(1, -1);
+			if (/^[^\s<>|;&()\x60]+$/.test(inner)) return inner;
+			const runs = quoted.startsWith('"') ? inner.match(/\$\([^)]*\)|\x60[^\x60]*\x60/g) : null;
+			return runs ? `'' ${runs.map(run => `; ${run.replace(/^\$\(|\)$|\x60/g, " ")} ;`).join(" ")}` : "''";
+		})
 		.replace(/(^|\s)#[^\n]*/g, "$1");
 }
 
@@ -90,15 +128,25 @@ const PYTHON_WRITES: { pattern: RegExp; what: string }[] = [
 	{ pattern: /\.(write_text|write_bytes|touch|mkdir|unlink|rmdir|rename|symlink_to|hardlink_to|chmod)\s*\(/, what: "writes or deletes a file" },
 	{ pattern: /(?<!sys\.std(out|err))\.write(lines)?\s*\(/, what: "writes to a file" },
 	{ pattern: /\bos\.(remove|unlink|rmdir|removedirs|rename|replace|renames|makedirs|mkdir|chmod|chown|truncate|link|symlink|system|popen|exec\w*|spawn\w*|kill)\b/, what: "changes files or runs a command (os)" },
-	{ pattern: /\bshutil\./, what: "copies, moves or deletes files (shutil)" },
-	{ pattern: /\bsubprocess\b|\bpty\.spawn\b/, what: "runs a command (subprocess)" },
+	{ pattern: /\bshutil\.|\bfrom\s+shutil\s+import\b/, what: "copies, moves or deletes files (shutil)" },
+	{
+		pattern: /\bfrom\s+os\s+import\b[^\n]*\b(remove|unlink|rmdir|removedirs|rename|replace|renames|makedirs|mkdir|chmod|chown|truncate|link|symlink|system|popen|exec\w*|spawn\w*|kill)\b|\bfrom\s+os\s+import\s+\*/,
+		what: "changes files or runs a command (os)",
+	},
+	{ pattern: /\b__import__\s*\(|\bimportlib\b|(?<![\w.])(exec|eval)\s*\(|\bgetattr\s*\(\s*(os|shutil|subprocess|pathlib)\b/, what: "runs code built at run time (exec, eval, __import__)" },
+	{ pattern: /\bimport\s+(os|shutil|subprocess|pty)\s+as\b|\bfrom\s+(os|shutil|subprocess)\s+import\b[^\n]*\bas\b/, what: "imports os, shutil or subprocess under another name" },
+	{ pattern: /\bsubprocess\b|\bpty\.spawn\b|\bfrom\s+pty\s+import\b/, what: "runs a command (subprocess)" },
 	{ pattern: /\.to_(csv|json|parquet|excel|pickle|feather|hdf|sql|html|markdown|latex|stata|orc|xml)\s*\(/, what: "saves a table to a file" },
 	{ pattern: /\b(json|pickle|yaml|toml|marshal)\.(safe_)?dump\s*\(|\bnp\.(save\w*|tofile)\b|\.savefig\s*\(|\.save\s*\(/, what: "saves data to a file" },
 	{ pattern: /\bsqlite3\b|\.execute(many)?\s*\(\s*['"]\s*(insert|update|delete|drop|alter|create)/i, what: "changes a database" },
 	{ pattern: /\b(requests|httpx|session)\.(post|put|patch|delete)\s*\(|\burlopen\s*\([^)]*data\s*=/i, what: "sends data to a server" },
 	{ pattern: /\b(tempfile|zipfile|tarfile)\.\w+\([^)]*['"][wax]/, what: "writes an archive or temporary file" },
 	// omp's eval tool also runs JavaScript.
-	{ pattern: /\bfs\.(promises\.)?(write|append|rm|unlink|rename|mkdir|copy|cp|truncate|chmod|chown|symlink|link)\w*\s*\(|\bchild_process\b|\bBun\.(write|spawn)\b/, what: "writes files or runs a command" },
+	{
+		pattern:
+			/(\bfs|\brequire\s*\(\s*['"](node:)?fs(\/promises)?['"]\s*\))\.(promises\.)?(write|append|rm|unlink|rename|mkdir|copy|cp|truncate|chmod|chown|symlink|link)\w*\s*\(|\bchild_process\b|\bBun\.(write|spawn|\$)|\bBun\.file\([^)]*\)\.(delete|write)\b|\{[^}]*\b(write|append|rm|unlink|rename|mkdir|copy|cp|truncate|chmod|chown|symlink|link)\w*\b[^}]*\}\s*(=\s*(await\s+)?(require|import)\s*\(|from\s*['"](node:)?fs)|\b(?!fs\b)\w+\s*=\s*require\s*\(\s*['"](node:)?fs|import\s*\*\s*as\s+(?!fs\b)\w+\s+from\s*['"](node:)?fs/,
+		what: "writes files or runs a command",
+	},
 ];
 
 /** What in this Python code writes, deletes or runs something, if anything. */
@@ -114,14 +162,38 @@ export function inlinePython(command: string): string[] {
 	return codes;
 }
 
+/** Shell code fed to a shell in a here-document (`bash <<'EOF' … EOF`). */
+function shellHereDocs(command: string): string[] {
+	return [...command.matchAll(/(?:^|[\s;&|(])(?:bash|sh|zsh|fish)\b[^\n<]*<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n\s*\1\s*(?:\n|$)/g)].map(match => match[2]);
+}
+
+/** JavaScript run inline: `node -e "…"`, `node -p '…'`, or a here-document fed to node. */
+function inlineNode(command: string): string[] {
+	const codes: string[] = [];
+	for (const match of command.matchAll(/\bnode\s+(?:-[a-zA-Z-]+\s+)*-[ep]\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g)) codes.push(match[1] ?? match[2] ?? "");
+	for (const match of command.matchAll(/\bnode\b[^\n<]*<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n\s*\1\s*(?:\n|$)/g)) codes.push(match[2]);
+	return codes;
+}
+
+/** Inline code passed in double quotes with a $ in it: built from a variable, so not what the rules read. */
+function codeFromVariable(command: string): boolean {
+	return /\b(python3?(\.\d+)?\s+(-[a-zA-Z]+\s+)*-c|node\s+(-[a-zA-Z-]+\s+)*-[ep])\s+"(?:[^"\\]|\\.)*\$/.test(command);
+}
+
 /** The script files a command runs with Python, or as a shell script (`bash x.sh`, `./x.sh`). */
-function scriptsRun(command: string): { path: string; python: boolean }[] {
-	const scripts: { path: string; python: boolean }[] = [];
+function scriptsRun(command: string): { path: string; python: boolean; awk?: boolean }[] {
+	const scripts: { path: string; python: boolean; awk?: boolean }[] = [];
 	for (const match of command.matchAll(/(?:^|[\s;&|(])python3?(?:\.\d+)?\s+((?:-[a-zA-Z]+\s+)*)([^\s;&|<>'"-][^\s;&|<>]*)/g)) {
 		if (/(^|\s)-[a-zA-Z]*[cm]\s*$/.test(match[1])) continue; // -c code or -m module: not a file
 		scripts.push({ path: match[2], python: true });
 	}
-	for (const match of command.matchAll(/(?:^|[\s;&|(])(?:(?:bash|sh|zsh)\s+(?!-)([^\s;&|<>]+\.sh)|(\.{1,2}\/[^\s;&|<>]+\.sh))\b/g)) scripts.push({ path: match[1] ?? match[2], python: false });
+	// A shell given a file (bash x.bash, sh -x run), and a program run by its path at a command's start (./deploy).
+	for (const match of command.matchAll(/(?:^|[\s;&|(])(?:bash|sh|zsh|dash|ksh)\s+((?:-[a-zA-Z]+\s+)*)([^\s;&|<>'"-][^\s;&|<>]*)/g)) {
+		if (/(^|\s)-[a-zA-Z]*[cs]\s*$/.test(match[1])) continue; // -c code (a rule of its own) or -s (its input)
+		scripts.push({ path: match[2], python: false });
+	}
+	for (const match of command.matchAll(/(?:^|[;&|(\n])\s*(\.{1,2}\/[^\s;&|<>]+)/g)) scripts.push({ path: match[1], python: /\.py$/.test(match[1]) });
+	for (const match of command.matchAll(/(?:^|[\s;&|(])[gmn]?awk\b[^;&|\n]*\s-f\s*([^\s;&|<>]+)/g)) scripts.push({ path: match[1], python: false, awk: true });
 	return scripts;
 }
 
@@ -152,6 +224,98 @@ function matchRules(command: string): RuleDecision {
 	return { decision: "allow" };
 }
 
+/** Words that run the command after them: their own options and arguments, then the program. */
+const LAUNCHERS = new Set(["timeout", "nohup", "env", "nice", "ionice", "stdbuf", "time", "command", "exec", "setsid", "sudo", "doas", "caffeinate", "unbuffer", "chronic", "xargs", "builtin"]);
+
+/**
+ * Why the rules can't read a command plainly, if they can't: Auto then asks rather than guess. The shell
+ * has many ways to spell one command (r''m, r\m, $'\x72m', a program in a variable, quotes inside a
+ * word): the rules read words as typed, so anything that may spell a program another way asks.
+ */
+export function unreadableShell(command: string): string | undefined {
+	const text = command.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<$2$3");
+	let quote: "'" | '"' | undefined;
+	let word = "";
+	let words: string[] = [];
+	const segments: string[][] = [];
+	const endWord = () => {
+		if (word) words.push(word);
+		word = "";
+	};
+	const endSegment = () => {
+		endWord();
+		if (words.length) segments.push(words);
+		words = [];
+	};
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (quote) {
+			if (c === quote) quote = undefined;
+			else if (quote === '"' && c === "\\") word += text[++i] ?? "";
+			word += c === quote ? c : quote === '"' && text[i - 1] === "\\" ? "" : c;
+			continue;
+		}
+		if (c === "#" && !word) {
+			const end = text.indexOf("\n", i);
+			i = (end === -1 ? text.length : end) - 1;
+			continue;
+		}
+		if (c === "$" && (text[i + 1] === "'" || text[i + 1] === '"')) return "it uses $'…' quoting";
+		if (c === "\\") {
+			const next = text[i + 1] ?? "";
+			if (next === "\n" || next === "\r") {
+				i++; // a line continuation
+				continue;
+			}
+			if (/[\w'"$\\]/.test(next)) return "it escapes characters with \\";
+			word += c + next;
+			i++;
+			continue;
+		}
+		if (c === "'" || c === '"') {
+			quote = c;
+			word += c;
+			continue;
+		}
+		if (/[;&|()\n\x60]/.test(c)) {
+			endSegment();
+			continue;
+		}
+		if (c === " " || c === "\t") {
+			endWord();
+			continue;
+		}
+		word += c;
+	}
+	if (quote) return "it has a quote that isn't closed";
+	endSegment();
+	for (const segment of segments) {
+		let i = 0;
+		// Settings before the program (FOO=1 cmd), and launchers with their options and arguments.
+		while (i < segment.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(segment[i])) i++;
+		while (i < segment.length && LAUNCHERS.has(segment[i])) {
+			i++;
+			while (i < segment.length && (/^-/.test(segment[i]) || /^\d+[smhd]?$/.test(segment[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(segment[i]))) i++;
+		}
+		const program = segment[i];
+		if (program === undefined || /^[<>]/.test(program) || program === "{" || program === "}" || program === "!") continue;
+		if (program.includes("$")) return "its program is chosen by a variable";
+		// A plain name or path, or one quoted whole ("rm"): anything else may spell a program another way.
+		if (!/^(\\?[\w./~+:@%,-]+|"[\w./~+:@%,-]+"|'[\w./~+:@%,-]+')$/.test(program)) return "its program name is written in a way the rules can't read";
+	}
+	return undefined;
+}
+
+/** Text naming a secret: a key, token or password file or folder, or a pattern that may match one. */
+export function namesSecret(text: string): boolean {
+	return text.split(/[\s;&|<>()'"=`,]+/).some(typed => {
+		if (typed === "") return false;
+		// omp's read takes a line range after the name (.env:1-20); a path may come as a file:// address.
+		const word = typed.replace(/^file:\/\//, "").replace(/:[^/:]*$/, "");
+		return [typed, word].some(form => SENSITIVE_FOLDER.test(form) || SENSITIVE_FILE.test(form) || (/[*?[{]/.test(form) && MAYBE_SENSITIVE.test(form)));
+	});
+}
+
 /** What makes a command dangerous (it asks in every mode, marked so), if anything does. */
 export function dangerOf(command: string): string | undefined {
 	const ruled = matchRules(command);
@@ -166,19 +330,35 @@ export function dangerOf(command: string): string | undefined {
 export function autoDecision(command: string, folder: string, readScript: (path: string) => string | undefined): RuleDecision {
 	const ruled = matchRules(command);
 	if (ruled.decision !== "allow") return ruled;
-	for (const word of command.split(/[\s;&|<>()'"=`]+/)) {
-		if (word && (SENSITIVE_FOLDER.test(word) || SENSITIVE_FILE.test(word))) return { decision: "ask", reason: "reads a secret (a key, token or password file)" };
-	}
+	const unreadable = unreadableShell(command);
+	if (unreadable) return { decision: "ask", reason: `the rules can't read it plainly (${unreadable})` };
+	if (namesSecret(command)) return { decision: "ask", reason: "reads a secret (a key, token or password file)" };
+	if (codeFromVariable(command)) return { decision: "ask", reason: "runs code built from a variable, which can't be checked here" };
 	for (const code of inlinePython(command)) {
 		const writes = pythonWrites(code);
 		if (writes) return { decision: "ask", reason: `Python that ${writes}` };
 	}
+	for (const code of inlineNode(command)) {
+		const writes = pythonWrites(code);
+		if (writes) return { decision: "ask", reason: `JavaScript that ${writes}` };
+	}
+	for (const body of shellHereDocs(command)) {
+		const writes = shellScriptWrites(body);
+		if (writes) return { decision: "ask", reason: `shell code fed to a shell that ${writes}` };
+	}
+	if (/(?:^|[\s;&|(])(ruby|perl|php)\b[^\n<]*<</.test(command)) return { decision: "ask", reason: "feeds code to an interpreter that the rules can't check" };
 	if (runsModule(command)) return { decision: "ask", reason: "runs a Python module, whose code can't be checked here" };
 	for (const script of scriptsRun(command)) {
 		const path = isAbsolute(script.path) ? script.path : resolve(folder, script.path.replace(/^~(?=\/)/, process.env.HOME ?? "~"));
 		const text = readScript(path);
 		if (text === undefined) return { decision: "ask", reason: `runs ${script.path}, which can't be read to check it` };
-		const writes = script.python ? pythonWrites(text) : shellScriptWrites(text);
+		const writes = script.awk
+			? /system\s*\(|\bprintf?\b[^;}]*>|\|\s*"|"\s*\|\s*getline/.test(text)
+				? "writes files or runs commands (awk)"
+				: undefined
+			: script.python || /^#!.*python/.test(text)
+				? pythonWrites(text)
+				: shellScriptWrites(text);
 		if (writes) return { decision: "ask", reason: `runs ${script.path}, which ${writes}` };
 	}
 	return { decision: "allow" };

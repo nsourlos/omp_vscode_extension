@@ -175,7 +175,7 @@ export const SENSITIVE_FOLDER = /(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.az
 export const SENSITIVE_FILE =
 	/(^|\/)(\.env(\.(?!(example|sample|template|dist)$)[^/]+)?|[^/]*\.(pem|key|p12|pfx|keychain-db)|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.git-credentials)$/i;
 /** In a word bash expands (a glob or brace), anything that might match one of those, or a hidden file. */
-const MAYBE_SENSITIVE = /\.(env|ssh|aws|gnupg|kube|docker|azure|netrc|npmrc|pypirc|pem|key|p12|pfx)|id_|credential|keychain|password|(^|\/)\.[^/]*[*?[{]/i;
+export const MAYBE_SENSITIVE = /\.(env|ssh|aws|gnupg|kube|docker|azure|netrc|npmrc|pypirc|pem|key|p12|pfx)|id_|credential|keychain|password|(^|\/)\.[^/]*[*?[{]/i;
 /** The secrets in a home folder, which a recursive search of any folder holding them reads. */
 const HOME_SECRETS = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".password-store", ".config/gh", ".config/gcloud", "Library/Keychains", ".netrc", ".npmrc", ".pypirc", ".git-credentials"];
 
@@ -206,6 +206,14 @@ export function forMatching(path: string, separator = sep): string {
 
 function within(path: string, folder: string): boolean {
 	return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+}
+
+/** A search of this folder (relative to `folder`, or under ~) would read secrets: it holds the home folder's keys and tokens. */
+export function searchesSecrets(path: string, folder: string, home = homedir()): boolean {
+	const expanded = path === "~" || path.startsWith("~/") ? home + path.slice(1) : path;
+	const searched = realPath(resolve(folder, expanded));
+	const realHome = realPath(home);
+	return HOME_SECRETS.some(secret => within(join(realHome, secret), searched));
 }
 
 export interface ReadScope {

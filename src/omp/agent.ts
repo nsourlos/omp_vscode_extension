@@ -171,6 +171,40 @@ export function bunVersion(ompCommand: string): Promise<string | undefined> {
 	});
 }
 
+/** omp's version ("19.4.3"), or undefined when it can't be told; each omp command is asked once. */
+const ompVersions = new Map<string, Promise<string | undefined>>();
+export function ompVersion(ompCommand: string): Promise<string | undefined> {
+	let version = ompVersions.get(ompCommand);
+	if (!version) {
+		version = new Promise(resolve => {
+			const child = spawn(ompCommand, ["--version"], { env: ompEnvironment(), stdio: ["ignore", "pipe", "ignore"] });
+			let stdout = "";
+			const timer = setTimeout(() => {
+				child.kill();
+				resolve(undefined);
+			}, 10_000);
+			child.stdout!.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+			child.on("error", () => {
+				clearTimeout(timer);
+				resolve(undefined);
+			});
+			child.on("close", () => {
+				clearTimeout(timer);
+				resolve(/\bomp\/(\d+\.\d+\.\d+)/.exec(stdout)?.[1]);
+			});
+		});
+		ompVersions.set(ompCommand, version);
+	}
+	return version;
+}
+
+/** `version` is `minimum` or newer (both "major.minor.patch"). */
+export function versionAtLeast(version: string, minimum: string): boolean {
+	const [a, b] = [version, minimum].map(text => text.split(".").map(Number));
+	for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+	return true;
+}
+
 /** Full path to omp (finds omp, omp.exe, omp.cmd…), or the name itself if not found. */
 export function resolveOmpCommand(configured: string): string {
 	return which.sync(configured, { nothrow: true, path: searchPath() }) ?? configured;

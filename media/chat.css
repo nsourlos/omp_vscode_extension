@@ -281,10 +281,6 @@ textarea:focus {
 	border-left: 3px solid var(--vscode-charts-green);
 }
 
-#mode[data-mode="write"] {
-	border-left: 3px solid var(--vscode-charts-blue);
-}
-
 #mode[data-mode="auto"] {
 	border-left: 3px solid var(--vscode-charts-orange);
 	color: var(--vscode-charts-orange);
