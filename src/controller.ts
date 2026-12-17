@@ -4,6 +4,7 @@
  * write becomes a hunk-by-hunk review before anything is saved.
  */
 import { execFile } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
@@ -36,11 +37,13 @@ import type {
 } from "./acp/types";
 import type { ChatPanel } from "./chatPanel";
 import { completeInFolder, gitStagePaths, mentionsIn, rankMentions, splitMentionQuery, type MentionItem } from "./mentions";
-import { OmpAgent, REPLAYED_UPDATES, bunCertificateProblem, bunVersion, ompSavedToken, resolveOmpCommand } from "./omp/agent";
+import { OmpAgent, REPLAYED_UPDATES, bunCertificateProblem, bunVersion, ompSavedToken, ompVersion, resolveOmpCommand, versionAtLeast } from "./omp/agent";
 import { BackgroundWatch } from "./omp/background";
+import { autoDecision, dangerOf, namesSecret, pythonWrites, unreadableShell } from "./omp/rules";
 import { addSavedLogins, loadMcpServers, mcpConfigFiles } from "./omp/mcp";
 import {
 	DIFF_REVIEWED_TOOLS,
+	searchesSecrets,
 	PREFER_EDIT_TOOL_PROMPT,
 	codeOfToolInput,
 	commandParts,
@@ -87,6 +90,32 @@ const BUSY_WAIT_MS = 5 * 60_000;
 /** How long the rejection of a command waits for omp to take the note that goes with it (see rejectNote). */
 const STEER_WAIT_MS = 10_000;
 
+/**
+ * How much runs without asking (the button next to Send). omp itself runs in its strictest mode
+ * (--approval-mode always-ask-cached), asking the extension even before reading a file, and the
+ * extension answers by the mode and the rules in src/omp/rules.ts:
+ * - always-ask: only reading runs on its own (as omp's "always ask");
+ * - ask-remember: file reads ask too, with omp's choices to remember a file or folder;
+ * - auto: commands and code too (omp's "yolo"), except what the rules ask about.
+ */
+export const APPROVAL_MODES = ["always-ask", "ask-remember", "auto"] as const;
+export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+
+/** omp's tools that read files: it asks about them only in its strictest mode, answered here unless the mode is Ask and remember. */
+const READ_TOOLS = new Set(["read", "grep", "glob", "ast_grep", "find", "ls"]);
+/** omp's tools that change files without a diff to review: they ask in every mode. */
+const NO_DIFF_TOOLS = new Set(["delete", "move", "ast_edit"]);
+/** omp's tools Auto runs without asking (their commands and code still checked): any other tool asks. */
+const AUTO_TOOLS = new Set(["bash", "ssh", "eval", "python", "browser", "task", "github"]);
+/** github tool operations that change something on GitHub, which ask in Auto as git push does. */
+const GITHUB_CHANGES = /push|create|merge|close|comment|edit|delete|checkout|review|approve|label|assign|reopen|update|dispatch|cancel|rerun|lock|transfer|fork/i;
+/** The first omp with the approval mode the extension runs it in (--approval-mode always-ask-cached). */
+const MIN_OMP_FOR_MODES = "18.12.3";
+/** omp's tools that read files' contents when searching: one over a folder holding secrets asks. */
+const SEARCH_TOOLS = new Set(["grep", "ast_grep"]);
+/** The largest script read to check what it does (see autoDecision). */
+const MAX_SCRIPT_BYTES = 1024 * 1024;
+
 /** The extension's own permission option; answered to omp as "allow once". */
 const ALLOW_READ_ONLY = "omp-vscode:allow-read-only";
 
@@ -110,6 +139,8 @@ export class Controller implements vscode.Disposable {
 	 * in any folder, for as long as this chat tab is open. A secret still asks.
 	 */
 	#allowReading = false;
+	/** How much runs without asking in this chat (see APPROVAL_MODES); each tab starts in Always ask. */
+	#mode: ApprovalMode = "always-ask";
 	#namingAttempts = 0;
 	/** The omp session whose conversation the chat already shows, so loading it again replays nothing. */
 	#shownSessionId: string | undefined;
@@ -121,6 +152,8 @@ export class Controller implements vscode.Disposable {
 	#naming = false;
 	/** Code of the tool calls still running (eval), so a bare "Allow tool: browser" can show what it will do. */
 	#runningCode = new Map<string, string>();
+	/** The tool calls still running, by id: their tool and input, which omp's approval questions don't all name. */
+	#runningTools = new Map<string, { name: string; input: any }>();
 	#queue: QueuedMessage[] = [];
 	/** Files attached in the input and not sent yet, by id; the chat page shows their chips. */
 	#drafts = new Map<string, Attachment>();
@@ -169,6 +202,7 @@ export class Controller implements vscode.Disposable {
 				if (info.owner === this.id) chat.post({ type: "review", info });
 			}),
 		);
+		chat.post({ type: "mode", mode: this.#mode }); // shown on the button next to Send
 	}
 
 	/**
@@ -207,6 +241,9 @@ export class Controller implements vscode.Disposable {
 				return;
 			}
 		}
+		// The message goes now: a call a stopped turn left unfinished is no longer running. Not before
+		// knowing it goes: omp's own work may be running calls whose checks (a secret's read) need them.
+		this.#runningTools.clear();
 		attachments = await this.#withinTextBudget(attachments);
 		this.chat.post({ type: "user", text, attachments: attachments.map(chipOf), sentAt: Date.now() });
 		this.chat.post({ type: "status", state: "busy" });
@@ -805,6 +842,14 @@ export class Controller implements vscode.Disposable {
 		if (!folder) throw new Error("Open a folder first: omp works inside a project folder.");
 		const config = vscode.workspace.getConfiguration("omp");
 		const args = [...config.get<string[]>("extraArgs", [])];
+		// omp asks the extension about everything, file reads included, whatever its config says, so the
+		// mode chosen here (and the rules) decide; unless the user chose otherwise in extraArgs. An omp
+		// older than 18.12.3 doesn't know this mode, and wouldn't start with it.
+		if (!args.some(arg => /^--(approval-mode|yolo|auto-approve)(=|$)/.test(arg))) {
+			const version = await ompVersion(resolveOmpCommand(config.get<string>("path", "omp")));
+			if (version === undefined || versionAtLeast(version, MIN_OMP_FOR_MODES)) args.push("--approval-mode", "always-ask-cached");
+			else this.#notice("warning", `omp ${version} is older than ${MIN_OMP_FOR_MODES}, so it asks the extension only as its own settings say: the approval modes can't be applied in full, and Ask and remember doesn't work. Update omp (bun update -g @oh-my-pi/pi-coding-agent).`);
+		}
 		if (config.get<boolean>("preferEditTool", true)) args.push("--append-system-prompt", PREFER_EDIT_TOOL_PROMPT);
 		const mcp = config.get<boolean>("useMcpServers", true)
 			? loadMcpServers(mcpConfigFiles(folder.uri.fsPath, vscode.workspace.isTrusted))
@@ -848,6 +893,7 @@ export class Controller implements vscode.Disposable {
 			this.#shownSessionId = session.sessionId;
 			this.chat.setSessionId(session.sessionId);
 			this.#watchBackground(session.sessionId);
+			this.#runningTools.clear(); // a new omp: the calls of one that stopped are over
 			this.log(`omp session ${session.sessionId} started in ${folder.uri.fsPath}`);
 			if (loadSessionId && this.interrupted) {
 				this.interrupted = false;
@@ -963,6 +1009,9 @@ export class Controller implements vscode.Disposable {
 			case "unqueue":
 				this.#unqueue(message.id);
 				break;
+			case "setMode":
+				this.#setMode(message.mode);
+				break;
 			case "sendNow":
 				// The queue waits for omp's background work; the user doesn't want to wait. Not while omp
 				// carries on by itself, which it does before taking any message.
@@ -1035,8 +1084,14 @@ export class Controller implements vscode.Disposable {
 		if (this.#naming && update.sessionUpdate === "agent_message_chunk") return; // omp's "Session renamed to …"
 		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
 			const code = codeOfToolInput(update.rawInput);
-			if (update.status === "completed" || update.status === "failed") this.#runningCode.delete(update.toolCallId);
-			else if (code) this.#runningCode.set(update.toolCallId, code);
+			if (update.status === "completed" || update.status === "failed") {
+				this.#runningCode.delete(update.toolCallId);
+				this.#runningTools.delete(update.toolCallId);
+			} else {
+				if (code) this.#runningCode.set(update.toolCallId, code);
+				const name = (update as { name?: unknown }).name;
+				if (typeof name === "string" && update.rawInput !== undefined) this.#runningTools.set(update.toolCallId, { name, input: update.rawInput });
+			}
 			// A command omp moved to the background: it goes on after the call has returned.
 			const moved = (update.rawOutput as any)?.details?.async;
 			if (moved?.state === "running" && typeof moved.jobId === "string" && !this.#loadingSessionId) this.#movedToBackground.add(moved.jobId);
@@ -1093,7 +1148,10 @@ export class Controller implements vscode.Disposable {
 		this.#noteOwnWork();
 		const command: string | undefined =
 			typeof params.toolCall.rawInput?.command === "string" ? params.toolCall.rawInput.command : undefined;
+		const toolName = (params.toolCall as { toolName?: unknown }).toolName;
 		const allowOnce = params.options.find(option => option.kind === "allow_once");
+		// A dangerous command (a forced git push, rm -rf ~…) asks in every mode, whatever else allows it.
+		const danger = command !== undefined ? dangerOf(command) : undefined;
 		const parts = command !== undefined && allowOnce !== undefined ? commandParts(command) : undefined;
 		const readOnly = parts !== undefined && parts.every(part => part.readOnly);
 		// omp's shell can run a command in another folder (its `cwd` option) instead of using `cd`.
@@ -1102,14 +1160,38 @@ export class Controller implements vscode.Disposable {
 		const scope = readOnly && folder !== undefined ? readScope(command!, folder, cwd) : undefined;
 		// A secret (a key, token or password file) is read only when asked, every time.
 		const sensitive = scope?.sensitive ?? false;
-		if (readOnly && !sensitive) {
+		if (readOnly && !sensitive && !danger) {
 			const config = vscode.workspace.getConfiguration("omp");
-			const inFolder = scope?.inside === true && config.get<boolean>("autoAllowReadsInFolder", true);
+			// In Ask and remember, reading asks too, unless the user chose "Always allow reading".
+			const inFolder = this.#mode !== "ask-remember" && scope?.inside === true && config.get<boolean>("autoAllowReadsInFolder", true);
 			if (inFolder || this.#allowReading) {
 				this.log(`auto-allowed a read-only command${inFolder ? " inside the folder" : ""}: ${command}`);
 				this.chat.post({ type: "autoAllowed", toolCallId: params.toolCall.toolCallId, inFolder });
 				return { outcome: { outcome: "selected", optionId: allowOnce!.optionId } };
 			}
+		}
+		// In Auto mode, everything else runs too, unless a rule asks; then the card says why.
+		const unreadable = command !== undefined && !danger ? unreadableShell(command) : undefined;
+		let modeWarning: string | undefined = danger
+			? `Dangerous: ${danger}. Check it carefully before allowing it.`
+			: unreadable
+				? `The rules can't read this command plainly (${unreadable}), so they can't tell what it runs. Check it carefully.`
+				: undefined;
+		// A secret asks in every mode (its warning says so), Auto included.
+		if (this.#mode === "auto" && allowOnce && !danger && !sensitive) {
+			const runsIn = folder !== undefined ? resolve(folder, cwd ?? ".") : (cwd ?? process.cwd());
+			// omp asks this way only before a command, its delete and move tools, and an edit that deletes
+			// or moves a file: none of those but the command shows a diff.
+			const decision =
+				command !== undefined
+					? autoDecision(command, runsIn, path => readScript(path))
+					: { decision: "ask" as const, reason: `${params.toolCall.title ?? toolName ?? "a file change"}: changes files with no diff to review` };
+			if (decision.decision === "allow") {
+				this.log(`auto-allowed in Auto mode: ${command ?? params.toolCall.title ?? toolName}`);
+				this.chat.post({ type: "autoAllowed", toolCallId: params.toolCall.toolCallId, inFolder: false, mode: "auto" });
+				return { outcome: { outcome: "selected", optionId: allowOnce.optionId } };
+			}
+			modeWarning = `Asks even in Auto mode: ${decision.reason}.`;
 		}
 		// "Always allow reading" is offered until chosen, on a command with a part that only reads.
 		const offerReading = !this.#allowReading && (parts ?? []).some(part => part.readOnly);
@@ -1117,13 +1199,14 @@ export class Controller implements vscode.Disposable {
 			this.#allowReading = true;
 		};
 
-		// omp's own "always" answers cover every later shell command in the session: "always allow"
-		// would let writes through and "always reject" would silently refuse even `ls`. Neither is
-		// offered for commands. Instead, "always" covers commands that only read: a button on such a
-		// command, and on any other a checkbox that leaves this one's answer to the user.
+		// omp's own "always" answers cover every later call of the tool in the session: "always allow"
+		// would let any command (or every delete or move) through, past the mode and the rules, and
+		// "always reject" would silently refuse even `ls`. Neither is offered. Instead, "always" covers
+		// commands that only read: a button on such a command, and on any other a checkbox that leaves
+		// this one's answer to the user.
 		const options: (PermissionOption & { description?: string })[] = [];
 		for (const option of params.options) {
-			if (command !== undefined && (option.kind === "allow_always" || option.kind === "reject_always")) continue;
+			if (option.kind === "allow_always" || option.kind === "reject_always") continue;
 			options.push(option);
 			// Not on a command that reads a secret: those ask every time.
 			if (readOnly && !sensitive && offerReading && option === allowOnce) {
@@ -1147,9 +1230,7 @@ export class Controller implements vscode.Disposable {
 				cwd,
 				warning: sensitive
 					? "This command reads a secret (a key, token or password file), so it asks every time."
-					: command && warn
-						? fileChangeWarning(command)
-						: undefined,
+					: (modeWarning ?? (command && warn ? fileChangeWarning(command) : undefined)),
 				locations: params.toolCall.locations?.map(l => l.path),
 				options,
 				// The checkbox: allow reading from now on, whatever this command's answer.
@@ -1208,6 +1289,39 @@ export class Controller implements vscode.Disposable {
 		return optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } };
 	}
 
+	/** The input of the newest running call of this tool, if one is known. */
+	#pendingInput(tool: string): any {
+		return [...this.#runningTools.values()].reverse().find(call => call.name === tool)?.input;
+	}
+
+	/**
+	 * A running call of this reading tool names a secret. omp's question names only the folder (and lists
+	 * it), so the file comes from the call itself (omp tells its input before asking).
+	 */
+	#pendingReadsSecret(tool: string): boolean {
+		for (const call of this.#runningTools.values()) {
+			if (call.name !== tool || typeof call.input !== "object" || call.input === null) continue;
+			const named = [call.input.path, call.input.file, call.input.pattern, call.input.glob, ...(Array.isArray(call.input.paths) ? call.input.paths : [])].filter(value => typeof value === "string");
+			if (named.some(value => namesSecret(value))) return true;
+			// A search reads every file under the folder: one holding secrets (your home folder) asks.
+			const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+			if (SEARCH_TOOLS.has(tool) && searchesSecrets(typeof call.input.path === "string" ? call.input.path : ".", folder)) return true;
+		}
+		return false;
+	}
+
+	/** The mode chosen with the button next to Send (see APPROVAL_MODES). */
+	#setMode(mode: unknown): void {
+		if (!APPROVAL_MODES.includes(mode as ApprovalMode) || mode === this.#mode) return;
+		this.#mode = mode as ApprovalMode;
+		this.log(`approval mode: ${this.#mode}`);
+		this.chat.post({ type: "mode", mode: this.#mode });
+	}
+
+	get mode(): ApprovalMode {
+		return this.#mode;
+	}
+
 	async #elicit(params: ElicitationParams): Promise<ElicitationResult> {
 		this.#noteOwnWork();
 		if (params.mode === "url") {
@@ -1217,15 +1331,53 @@ export class Controller implements vscode.Disposable {
 		}
 		const properties = params.requestedSchema?.properties ?? {};
 		const approval = parseApprovalMessage(params.message);
-		const isApproveDeny = properties.value?.enum?.includes("Approve") && properties.value.enum.includes("Deny");
+		// omp's approval: Approve or Deny, or in its strictest mode also choices that remember a file or
+		// folder ("Approve Directory: ~/src", "Always Approve File: …"), with "Approve Once" for this call.
+		const choices: string[] = Array.isArray(properties.value?.enum) ? properties.value.enum.filter((choice: unknown) => typeof choice === "string") : [];
+		const approveOnce = choices.includes("Approve") ? "Approve" : choices.includes("Approve Once") ? "Approve Once" : undefined;
 
-		if (approval && isApproveDeny) {
+		if (approval && approveOnce && choices.includes("Deny")) {
 			const config = vscode.workspace.getConfiguration("omp");
+			const approve = { action: "accept" as const, content: { value: approveOnce } };
 			if (DIFF_REVIEWED_TOOLS.has(approval.toolName) && config.get<boolean>("autoApproveEditPrompts", true)) {
 				this.log(`auto-approved ${approval.toolName} (the diff review comes next): ${approval.details}`);
-				return { action: "accept", content: { value: "Approve" } };
+				return approve;
 			}
-			const warn = config.get<boolean>("warnOnShellFileChanges", true) && approval.toolName === "bash";
+			// Reading a file, which omp asks about only because it runs in its strictest mode; a secret asks.
+			const readTool = READ_TOOLS.has(approval.toolName);
+			const secret = readTool && this.#pendingReadsSecret(approval.toolName);
+			if (readTool && !secret && this.#mode !== "ask-remember") return approve;
+			const command = approval.toolName === "bash" || approval.toolName === "ssh";
+			const danger = command ? dangerOf(approval.details) : undefined;
+			let modeWarning: string | undefined = danger
+				? `Dangerous: ${danger}. Check it carefully before allowing it.`
+				: secret
+					? "This reads a secret (a key, token or password file), so it asks every time."
+					: NO_DIFF_TOOLS.has(approval.toolName)
+						? "This changes files with no diff to review, so it asks in every mode."
+						: undefined;
+			if (this.#mode === "auto" && !danger && !secret && !NO_DIFF_TOOLS.has(approval.toolName)) {
+				const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+				const code = approval.toolName === "eval" || approval.toolName === "python" ? [approval.details, ...this.#runningCode.values()].join("\n") : undefined;
+				const writes = code !== undefined ? pythonWrites(code) : undefined;
+				const githubOp = approval.toolName === "github" ? `${this.#pendingInput("github")?.op ?? ""} ${approval.details}` : "";
+				const decision = command
+					? // ssh runs on another machine: a script it runs there can't be read here, so it asks.
+						autoDecision(approval.details, folder, path => (approval.toolName === "ssh" ? undefined : readScript(path)))
+					: writes
+						? { decision: "ask" as const, reason: `code that ${writes}` }
+						: approval.toolName === "github" && GITHUB_CHANGES.test(githubOp)
+							? { decision: "ask" as const, reason: "changes something on GitHub (a push, a pull request, a comment…)" }
+							: AUTO_TOOLS.has(approval.toolName)
+								? { decision: "allow" as const }
+								: { decision: "ask" as const, reason: `${approval.toolName} is a tool the Auto rules don't cover` };
+				if (decision.decision === "allow") {
+					this.log(`auto-approved ${approval.toolName} in Auto mode: ${approval.details}`);
+					return approve;
+				}
+				modeWarning = `Asks even in Auto mode: ${decision.reason}.`;
+			}
+			const warnShell = config.get<boolean>("warnOnShellFileChanges", true) && approval.toolName === "bash";
 			// omp's browser prompt names no page, so show the code that asked, but only when
 			// exactly one running code step uses the browser: a guess could show the wrong page.
 			const candidates: string[] = [];
@@ -1241,11 +1393,21 @@ export class Controller implements vscode.Disposable {
 					type: "approval",
 					toolName: approval.toolName,
 					details: approval.details,
-					warning: warn ? fileChangeWarning(approval.details) : undefined,
+					warning: modeWarning ?? (warnShell ? fileChangeWarning(approval.details) : undefined),
 					code,
 					urls: found?.urls,
 					someUrlsHidden: found?.someHidden,
 					unclear: candidates.length > 1,
+					// omp's choices to remember a file, this session or always: only for reading, not a secret.
+					// For any other tool, a remembered answer would let it past the mode and the rules.
+					// Not a folder: remembering it would cover a secret in it later, unasked.
+					// Only for omp's read tool: for a search, omp remembers the folder searched, whatever the label says.
+					choices:
+						approval.toolName === "read" && !secret
+							? choices.filter(choice => !/^(Always )?Approve Directory\b/.test(choice))
+							: approveOnce === "Approve"
+								? undefined
+								: [approveOnce, "Deny"],
 				},
 				undefined,
 			);
@@ -1277,6 +1439,18 @@ async function saveText(uri: vscode.Uri, text: string, exists: boolean): Promise
 function currentModelName(options: ConfigOption[]): string | undefined {
 	const model = options.find(option => option.category === "model" || option.id === "model");
 	return model?.options.find(choice => choice.value === model.currentValue)?.name;
+}
+
+/** A script's text, to check what it does; undefined when it can't be read (or is too large to). */
+function readScript(path: string): string | undefined {
+	try {
+		// Only a real file: reading a device or pipe (/dev/stdin, a fifo) could wait for good.
+		const stat = statSync(path);
+		if (!stat.isFile() || stat.size > MAX_SCRIPT_BYTES) return undefined;
+		return readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
 }
 
 function errorText(error: unknown): string {

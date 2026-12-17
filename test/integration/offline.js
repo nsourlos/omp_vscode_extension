@@ -1447,6 +1447,16 @@ exports.run = async function run() {
 			assert.ok(!fakeLog().slice(logged).some(e => e.event === "idleCancel"), "omp's own work was not stopped");
 			await waitFor(() => posts.at(-1).type === "status" && posts.at(-1).state === "idle", "their turns to end");
 
+			// A message sent while omp reads a secret during its own work doesn't make that read go unasked.
+			await session.controller.send(steps({ background: { jobId: "bg_6", command: "make", after: 200, readDuring: { path: ".env", delay: 1500 } } }));
+			await waitFor(() => fakeLog().some(e => e.event === "ownReadStart" && e.jobId === "bg_6"), "omp to start reading .env");
+			session.panel.receive({ type: "send", text: "meanwhile", attachments: [] });
+			const envRead = await waitFor(() => posts.find(m => m.type === "approval" && m.toolName === "read"), "the read of .env to ask");
+			assert.match(envRead.warning, /reads a secret/);
+			session.panel.receive({ type: "respond", requestId: envRead.requestId, value: "Deny", label: "Denied" });
+			await waitFor(() => fakeLog().some(e => e.event === "text" && e.text === "meanwhile"), "the waiting message to go once omp is done");
+			await waitFor(() => posts.at(-1).type === "status" && posts.at(-1).state === "idle", "its turn to end");
+
 			// "Send now" doesn't wait for the background work.
 			await session.controller.send(steps({ background: { jobId: "bg_2", command: "sleep 600", after: 60_000 } }));
 			logged = fakeLog().length;
@@ -1478,6 +1488,93 @@ exports.run = async function run() {
 			await waitFor(() => posts.some(m => m.type === "update" && m.update.content?.text === "A verification complete."), "omp's work after it");
 			const ran = posts.find(m => m.type === "update" && m.update.sessionUpdate === "tool_call_update" && m.update.toolCallId === "own-wake");
 			assert.equal(ran.update.status, "completed", "the approved command's card is told it ran");
+			session.panel.dispose();
+		},
+
+		async "the mode decides what runs without asking; dangerous commands ask in every mode; edits are left to the diff review"() {
+			const session = await newSession();
+			const posts = postsOf(session.panel);
+			session.panel.setChatTitle("Modes"); // named: no "/rename" after a turn
+			const logged = fakeLog().length;
+			const answers = () => fakeLog().slice(logged);
+			const lastAnswer = event => answers().filter(e => e.event === event).at(-1).result;
+			/** Run the steps, answer the card they raise, and check its warning. */
+			const asks = async (step, warning, answer) => {
+				const shown = posts.length;
+				const turn = session.controller.send(steps(...[step].flat()));
+				const card = await waitFor(() => posts.slice(shown).find(m => m.type === "permission" || m.type === "approval"), `a card for ${JSON.stringify(step)}`);
+				if (warning) assert.match(card.warning ?? "", warning, JSON.stringify(step));
+				if (card.type === "approval") session.panel.receive({ type: "respond", requestId: card.requestId, value: answer ?? "Deny", label: answer ?? "Denied" });
+				else respond(session.panel, card, answer ?? "reject_once", "Reject");
+				await turn;
+				return card;
+			};
+			// As omp offers them before a read in its strictest mode.
+			const readChoices = ["Approve Directory: ~/proj", "Approve File", "Always Approve Directory: ~/proj", "Always Approve File", "Approve Once", "Deny"];
+
+			await asks({ permission: "ls" }); // reads in the folder ask in these tests (omp.autoAllowReadsInFolder off)
+			const started = fakeLog().filter(e => e.event === "session/new").at(-1);
+			assert.deepEqual(started.args.slice(started.args.indexOf("--approval-mode"), started.args.indexOf("--approval-mode") + 2), ["--approval-mode", "always-ask-cached"], "omp asks the extension about everything");
+			assert.equal(session.controller.mode, "always-ask", "a tab starts in Always ask");
+
+			// Always ask: omp's question before reading a file is answered for it, unless the file is a secret.
+			await session.controller.send(steps({ approveChoices: { message: "read\nFolder: proj", choices: readChoices } }));
+			assert.equal(lastAnswer("approve").content.value, "Approve Once");
+			const envCard = await asks(
+				[{ update: { sessionUpdate: "tool_call", toolCallId: "r-env2", name: "read", title: "Read .env", kind: "read", status: "pending", rawInput: { path: ".env" } } }, { approveChoices: { message: "read\nFolder: proj", choices: readChoices } }],
+				/reads a secret/,
+			);
+			assert.deepEqual(envCard.choices, ["Approve Once", "Deny"], "a secret's read can't be remembered");
+			// omp's own search over the home folder reads its keys and tokens: it asks too.
+			await asks(
+				[{ update: { sessionUpdate: "tool_call", toolCallId: "g-home", name: "grep", title: "grep BEGIN", kind: "search", status: "pending", rawInput: { pattern: "BEGIN", path: "~" } } }, { approveChoices: { message: "grep\nFolder: ~", choices: readChoices } }],
+				/reads a secret/,
+			);
+			await session.controller.send(steps({ update: { sessionUpdate: "tool_call_update", toolCallId: "g-home", status: "failed" } }));
+			await session.controller.send(steps({ update: { sessionUpdate: "tool_call_update", toolCallId: "r-env2", status: "failed" } })); // denied: that read is over
+			// An edit that deletes a file (omp asks before it, with no diff to follow) asks, with no "always" answer.
+			const editCard = await asks({ toolPermission: { toolName: "edit", path: "a.txt" } });
+			assert.deepEqual(editCard.options.map(option => option.name), ["Allow once", "Reject"]);
+			// A dangerous command asks, marked so, in every mode.
+			await asks({ permission: "git push -f origin main" }, /^Dangerous: a forced git push/);
+
+			// Ask and remember: reading asks, with omp's choices to remember the file (not its folder, which would cover a secret in it).
+			session.panel.receive({ type: "setMode", mode: "ask-remember" });
+			const readCard = await asks({ approveChoices: { message: "read\nFile: a.txt", choices: readChoices } }, undefined, "Always Approve File");
+			assert.deepEqual(readCard.choices, ["Approve File", "Always Approve File", "Approve Once", "Deny"]);
+			assert.equal(lastAnswer("approve").content.value, "Always Approve File");
+			// A search: omp remembers the folder searched, whatever the label says, so only once or no.
+			const searchCard = await asks({ approveChoices: { message: "grep\nFolder: proj", choices: readChoices } }, undefined, "Approve Once");
+			assert.deepEqual(searchCard.choices, ["Approve Once", "Deny"]);
+
+			// Auto: commands run, except what the rules ask about; a delete asks, with no diff to review.
+			session.panel.receive({ type: "setMode", mode: "auto" });
+			assert.equal(posts.filter(m => m.type === "mode").at(-1).mode, "auto");
+			await session.controller.send(steps({ permission: "pytest -q" }));
+			assert.equal(lastAnswer("permission").outcome.optionId, "allow_once");
+			assert.equal(posts.filter(m => m.type === "autoAllowed").at(-1).mode, "auto");
+			await asks({ permission: "rm -rf build" }, /^Asks even in Auto mode: deletes, moves, copies/);
+			await asks({ permission: "git push origin main" }, /^Asks even in Auto mode: a git command that changes/);
+			await asks({ permission: "rm -rf ~" }, /^Dangerous: deleting your home folder/);
+			await asks({ permission: "r''m -rf build" }, /^Asks even in Auto mode: the rules can't read it plainly/);
+			await asks({ permission: "bash /dev/stdin" }, /can't be read to check it/); // not read: a stream could wait for good
+			await asks({ toolPermission: { toolName: "delete", path: "a.txt" } }, /^Asks even in Auto mode: delete a\.txt: changes files with no diff/);
+			await asks({ toolPermission: { toolName: "edit", path: "b.txt" } }, /^Asks even in Auto mode: edit b\.txt: changes files with no diff/);
+			await asks({ approve: "ast_edit\nsrc/**/*.ts" }, /changes files with no diff to review/);
+			await asks({ approve: "mcp__jira__create_issue\nsummary" }, /^Asks even in Auto mode: mcp__jira__create_issue is a tool the Auto rules don't cover/);
+			await asks(
+				[{ update: { sessionUpdate: "tool_call", toolCallId: "gh-1", name: "github", title: "github", kind: "other", status: "pending", rawInput: { op: "pr_push" } } }, { approve: "github\npush the branch" }],
+				/changes something on GitHub/,
+			);
+			await session.controller.send(steps({ update: { sessionUpdate: "tool_call", toolCallId: "gh-2", name: "github", title: "github", kind: "other", status: "pending", rawInput: { op: "pr_view" } } }, { approve: "github\nview the pull request" }));
+			assert.equal(lastAnswer("approve").content.value, "Approve", "reading on GitHub runs");
+			await asks({ approve: "eval\nopen('out.txt', 'w').write('x')" }, /^Asks even in Auto mode: code that opens a file for writing/);
+			await session.controller.send(steps({ approve: "eval\nprint(1)" }));
+			assert.equal(lastAnswer("approve").content.value, "Approve", "code that only prints runs");
+
+			// A mode the extension doesn't have is ignored.
+			session.panel.receive({ type: "setMode", mode: "write" });
+			assert.equal(session.controller.mode, "auto");
 			session.panel.dispose();
 		},
 

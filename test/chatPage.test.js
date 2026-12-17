@@ -23,7 +23,7 @@ const BODY = `<div id="question-bar" hidden>
   <div id="settings"></div>
   <div id="attachments" hidden></div>
   <textarea id="input"></textarea>
-  <div class="row"><button id="attach"></button><span id="status"></span><span id="usage"></span><button id="stop" hidden></button><button id="send"></button></div>
+  <div class="row"><button id="attach"></button><span id="status"></span><span id="usage"></span><button id="mode"></button><button id="stop" hidden></button><button id="send"></button></div>
 </footer>`;
 
 const windows = [];
@@ -1633,4 +1633,43 @@ test("a process omp runs in the background is shown, and messages don't wait for
 		continuing: false,
 	});
 	assert.match(bar.textContent, /^⏳ omp is still running 1 command in the background: \$ make \(0s\)\. It will report back.* omp also runs 1 process in the background\.$/);
+});
+
+test("the mode button next to Send shows the mode, picks another from its menu or with Shift+Tab", () => {
+	const chat = openChat();
+	const doc = chat.window.document;
+	const button = doc.getElementById("mode");
+	chat.deliver({ type: "mode", mode: "always-ask" });
+	assert.equal(button.textContent, "Always ask ▾");
+
+	button.click();
+	const items = [...doc.querySelectorAll(".mode-menu .mode-item")];
+	assert.deepEqual(items.map(item => item.querySelector("strong").textContent), ["Always ask", "Ask and remember", "Auto"]);
+	assert.ok(items[0].classList.contains("current"));
+	items[2].click();
+	assert.deepEqual(chat.posted.at(-1), { type: "setMode", mode: "auto" });
+	assert.equal(button.textContent, "Auto ▾");
+	assert.equal(button.dataset.mode, "auto");
+	assert.equal(doc.querySelector(".mode-menu"), null, "the menu closes");
+
+	const input = doc.getElementById("input");
+	input.dispatchEvent(new chat.window.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true }));
+	assert.deepEqual(chat.posted.at(-1), { type: "setMode", mode: "always-ask" }, "Shift+Tab goes round to the next");
+
+	chat.deliver(
+		{ type: "update", update: { sessionUpdate: "tool_call", toolCallId: "p2", title: "$ pytest -q", kind: "execute", status: "pending", rawInput: { command: "pytest -q" } } },
+		{ type: "autoAllowed", toolCallId: "p2", inFolder: false, mode: "auto" },
+	);
+	assert.equal(chat.log.querySelector(".tool-note").textContent, "Allowed automatically: Auto mode");
+});
+
+test("an approval with omp's remember choices offers each one", () => {
+	const chat = openChat();
+	const choices = ["Approve Directory: ~/src", "Always Approve Directory: ~/src", "Approve Once", "Deny"];
+	chat.deliver({ type: "approval", requestId: "9", toolName: "read", details: "File: ~/src/a.ts", choices });
+	const buttons = [...chat.log.querySelectorAll(".card .buttons button")];
+	assert.deepEqual(buttons.map(button => button.textContent), choices);
+	assert.equal(buttons[3].className, "reject");
+	buttons[1].click();
+	assert.deepEqual(chat.posted.at(-1), { type: "respond", requestId: "9", value: "Always Approve Directory: ~/src", label: "Always Approve Directory: ~/src" });
 });

@@ -8,6 +8,8 @@
 //   {"elicitUrl": "<url>"}          send a URL-mode elicitation
 //   {"permission": "<command>"}     ask permission to run a shell command ("toolCallId" ties it to a tool_call)
 //   {"approve": "<tool>\n<details>"} send omp's "Allow tool" approval prompt
+//   {"toolPermission": {"toolName", "path"}}  ask permission for omp's edit, delete or move tool
+//   {"approveChoices": {"message", "choices"}}  an "Allow tool" prompt with omp's remember choices
 //   {"say": "<text>"}               stream a message chunk
 //   {"update": {...}}               send this session/update as is (e.g. a tool_call)
 //   {"nameOnRename": "<title>"}     the next "/rename" names the chat this
@@ -54,6 +56,11 @@ if (args[0] === "token") {
 	}
 	process.stderr.write("No credentials found\n");
 	process.exit(1);
+}
+// `omp --version`, as omp answers it.
+if (args[0] === "--version") {
+	process.stdout.write("omp/19.4.3\n");
+	process.exit(0);
 }
 const flag = name => {
 	const index = args.indexOf(name);
@@ -119,7 +126,7 @@ const PERMISSION_OPTIONS = [
 ];
 
 /** omp carrying on by itself after `wake` (an entry of its file), as after a background job or process reports back. */
-async function runOwnTurn(id, wake, { askDuring, continueFor = 0, reply = "Done." }) {
+async function runOwnTurn(id, wake, { askDuring, readDuring, continueFor = 0, reply = "Done." }) {
 	writeEntry(wake);
 	ownTurnRunning = true;
 	record({ event: "ownTurnStart", jobId: id });
@@ -135,6 +142,21 @@ async function runOwnTurn(id, wake, { askDuring, continueFor = 0, reply = "Done.
 		record({ event: "ownPermission", result: answer.result });
 		const ran = answer.result?.outcome?.optionId === "allow_once";
 		writeMessage({ role: "toolResult", toolCallId, toolName: "bash", content: [{ type: "text", text: ran ? `ran ${askDuring}` : "Rejected by user" }], isError: !ran });
+	}
+	if (readDuring) {
+		// Like omp: the read is announced (with its file), and asked about only a little later.
+		const toolCallId = `own-read-${id}`;
+		send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId, name: "read", title: `Read ${readDuring.path}`, kind: "read", status: "pending", rawInput: { path: readDuring.path } } } });
+		record({ event: "ownReadStart", jobId: id });
+		await sleep(readDuring.delay ?? 0);
+		const answer = await request("elicitation/create", {
+			sessionId,
+			mode: "form",
+			message: "Allow tool: read\nFolder: .",
+			requestedSchema: { type: "object", properties: { value: { type: "string", enum: ["Approve File", "Approve Once", "Deny"] } }, required: ["value"] },
+		});
+		record({ event: "ownRead", result: answer.result });
+		send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed" } } });
 	}
 	await sleep(continueFor);
 	writeMessage({ role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" });
@@ -178,6 +200,25 @@ async function runSteps(steps) {
 				options: PERMISSION_OPTIONS,
 			});
 			record({ event: "permission", result: reply.result });
+		} else if (step.toolPermission) {
+			// omp 19 asks before its edit, delete and move tools too, naming the tool.
+			const { toolName, path } = step.toolPermission;
+			const reply = await request("session/request_permission", {
+				sessionId,
+				toolCall: { toolCallId: `call-${nextId}`, toolName, title: `${toolName} ${path}`, kind: toolName === "delete" ? "delete" : "edit", rawInput: { path } },
+				options: PERMISSION_OPTIONS,
+			});
+			record({ event: "permission", toolName, result: reply.result });
+		} else if (step.approveChoices) {
+			// As omp asks in its strictest mode: choices that remember a file or folder.
+			const { message, choices } = step.approveChoices;
+			const reply = await request("elicitation/create", {
+				sessionId,
+				mode: "form",
+				message: `Allow tool: ${message}`,
+				requestedSchema: { type: "object", properties: { value: { type: "string", enum: choices } }, required: ["value"] },
+			});
+			record({ event: "approve", result: reply.result });
 		} else if (step.approve) {
 			const reply = await request("elicitation/create", {
 				sessionId,
@@ -208,7 +249,7 @@ async function runSteps(steps) {
 		} else if (step.busyFor) {
 			busyPrompts = step.busyFor;
 		} else if (step.background) {
-			const { jobId, command, after = 1000, continueFor = 0, reply = "Done.", askDuring } = step.background;
+			const { jobId, command, after = 1000, continueFor = 0, reply = "Done.", askDuring, readDuring } = step.background;
 			const toolCallId = `call-${jobId}`;
 			const content = [{ type: "text", text: `Moved to the background as ${jobId}.` }];
 			const details = { async: { state: "running", jobId, type: "bash" } };
@@ -217,7 +258,7 @@ async function runSteps(steps) {
 			writeMessage({ role: "toolResult", toolCallId, toolName: "bash", content, details });
 			send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { content, details } } } });
 			const result = { type: "custom_message", customType: "async-result", content: `Background job ${jobId} has completed.`, details: { jobs: [{ jobId, type: "bash", label: command }] } };
-			setTimeout(() => void runOwnTurn(jobId, result, { askDuring, continueFor, reply }), after);
+			setTimeout(() => void runOwnTurn(jobId, result, { askDuring, readDuring, continueFor, reply }), after);
 		} else if (step.process) {
 			const { name, command, after = 1000, continueFor = 0, reply = "Done.", askDuring } = step.process;
 			const toolCallId = `call-${name}`;
@@ -255,7 +296,7 @@ async function handle(message) {
 			return send({ id: message.id, result: { protocolVersion: 1 } });
 		case "session/new": {
 			const servers = message.params.mcpServers ?? [];
-			record({ event: "session/new", cwd: message.params.cwd, mcpServers: servers.map(server => server.name) });
+			record({ event: "session/new", cwd: message.params.cwd, mcpServers: servers.map(server => server.name), args });
 			if (exitOnNew) {
 				process.stderr.write(`${exitOnNew}\n`);
 				process.exit(1);

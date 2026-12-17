@@ -373,3 +373,17 @@ test("reading programs' ways of leaking the environment, shortened writing optio
 	assert.equal(readScope("diff --recursive ~ /tmp/empty", folder, undefined, home).sensitive, true);
 	assert.equal(readScope("diff -u a.txt b.txt", folder, undefined, home).sensitive, false);
 });
+
+test("a search of a folder holding the home folder's secrets is known, and the omp version is compared", () => {
+	const { searchesSecrets, versionAtLeast } = require("../dist/core.js");
+	const home = path.join(os.tmpdir(), "omp-search-home");
+	const project = path.join(home, "Desktop", "proj");
+	assert.equal(searchesSecrets("~", project, home), true);
+	assert.equal(searchesSecrets(home, project, home), true);
+	assert.equal(searchesSecrets(".", project, home), false);
+	assert.equal(searchesSecrets("~/Desktop", project, home), false);
+	assert.equal(versionAtLeast("19.4.3", "18.12.3"), true);
+	assert.equal(versionAtLeast("18.12.3", "18.12.3"), true);
+	assert.equal(versionAtLeast("18.12.2", "18.12.3"), false);
+	assert.equal(versionAtLeast("18.9.10", "18.12.3"), false);
+});

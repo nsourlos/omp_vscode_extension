@@ -1,5 +1,5 @@
 /** VS Code-free modules, bundled separately so they can be tested with plain Node. */
-export { OmpAgent, bunCertificateProblem, bunVersion, ompBun, ompSavedToken, resolveOmpCommand } from "./omp/agent";
+export { OmpAgent, bunCertificateProblem, bunVersion, ompBun, ompSavedToken, resolveOmpCommand, versionAtLeast } from "./omp/agent";
 export {
 	addMcpServerToFile,
 	addSavedLogins,
@@ -21,6 +21,7 @@ export {
 	forMatching,
 	readScope,
 	rejectionMessage,
+	searchesSecrets,
 	urlsIn,
 	PREFER_EDIT_TOOL_PROMPT,
 } from "./omp/policy";
@@ -29,6 +30,7 @@ export { RpcError } from "./acp/rpc";
 export { completeInFolder, gitStagePaths, mentionsIn, rankMentions, splitMentionQuery } from "./mentions";
 export { mergeChunk } from "./chatHistory";
 export { BackgroundWatch } from "./omp/background";
+export { autoDecision, dangerOf, inlinePython, namesSecret, pythonWrites, unreadableShell } from "./omp/rules";
 export { SessionFileReader, SessionTracker, findSessionFile, ownTurnJobs, ownTurnStopReason, ownTurnUpdates } from "./omp/sessionLog";
 export { newTabState, readTabState, tabStateAfter, unsentFiles, unsentText } from "./tabState";
 export { chatsToShow, continuedIn, forgetDeleted, otherFolderChats } from "./savedChats";
