@@ -39,7 +39,8 @@ const ASK: Rule[] = [
 	// `install` only as a command of its own: "npm install" is the installs rule below.
 	{ pattern: new RegExp(String.raw`${AT}(rm|rmdir|unlink|shred|mv|cp|ln|truncate|dd|chmod|chown|chgrp|mkdir|touch|rsync)\b|${START}install\s`), reason: "deletes, moves, copies or changes files" },
 	// Also 2>err.log and &>out.log; not 2>&1 (to another stream) or > /dev/null.
-	{ pattern: /(^|[^<>=-])(\d*|&)>>?\|?\s*(?!&\d|&-|\/dev\/null\b)[^\s&|;>]/, reason: "writes a file (>)" },
+	// And >&file (stdout and stderr to a file); not >&2 or >&-.
+	{ pattern: /(^|[^<>=-])(\d*|&)>>?\|?\s*(?!&\d|&-|\/dev\/null\b)[^\s&|;>]|(^|[^<>=-])\d*>&\s*(?![\d-]|\/dev\/null\b)[^\s;&|<>]/, reason: "writes a file (>)" },
 	{ pattern: new RegExp(String.raw`${AT}tee\b`), reason: "writes a file (tee)" },
 	{ pattern: new RegExp(String.raw`${AT}(sed|perl)\b${SAME}\s(-[a-zA-Z]*i|--in-place)\b`), reason: "changes a file in place" },
 	{ pattern: new RegExp(String.raw`${AT}(patch|unzip|gunzip|bunzip2)\b|${AT}tar\b${SAME}(\s-?[a-zA-Z]*x|--extract)`), reason: "unpacks or patches files" },
@@ -74,10 +75,12 @@ const ASK: Rule[] = [
 	{ pattern: new RegExp(String.raw`${AT}(sudo|su|doas)\b`), reason: "runs as administrator" },
 	{
 		// Also after a launcher (timeout 60 bash -c …, nohup sh -c …, env eval …): any word before them.
-		pattern: new RegExp(String.raw`${AT}(eval|exec|xargs|source)\s|${START}\.\s|${AT}(bash|sh|zsh|fish|dash|ksh)\s+(-\S+\s+)*-[a-zA-Z]*c\b|\|\s*(bash|sh|zsh|fish)\b|\|\s*(python3?|node)\s*($|[;&|)])`),
+		pattern: new RegExp(String.raw`${AT}(eval|exec|xargs|source|watch|script|tmux|screen)\s|${START}\.\s|${AT}(bash|sh|zsh|fish|dash|ksh)\s+(-\S+\s+)*-[a-zA-Z]*c\b|\|\s*(bash|sh|zsh|fish)\b|\|\s*(python3?|node)\s*($|[;&|)])`),
 		reason: "runs a command the rules can't read",
 	},
 	{ pattern: new RegExp(String.raw`${AT}find\b${SAME}\s-(exec|execdir|ok|okdir|delete)\b`), reason: "find that runs or deletes" },
+	// Its command runs on another machine, out of the rules' sight (and quoted, so not read here either).
+	{ pattern: new RegExp(String.raw`${AT}(ssh|mosh)\s`), reason: "runs commands on another machine" },
 	// Code fed to an interpreter on its input: piped in (curl … | python3 -), or from a file (python3 < x.py).
 	{
 		pattern: new RegExp(String.raw`\|\s*(python3?(\.\d+)?|node|ruby|perl|php)((\s+-[a-zA-Z]*)*)(\s+-)?\s*($|[;&|)])|${AT}(python3?(\.\d+)?|node|ruby|perl|php|bash|sh|zsh|fish)\b${SAME}\s<\s*[^<\s]`),
@@ -165,7 +168,7 @@ export function inlinePython(command: string): string[] {
 
 /** Shell code fed to a shell in a here-document (`bash <<'EOF' … EOF`). */
 function shellHereDocs(command: string): string[] {
-	return [...command.matchAll(/(?:^|[\s;&|(])(?:bash|sh|zsh|fish)\b[^\n<]*<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n\s*\1\s*(?:\n|$)/g)].map(match => match[2]);
+	return [...command.matchAll(/(?:^|[\s;&|(])(?:\\|[^\s;&|()<>\x60'"]*\/)?(?:bash|sh|zsh|fish|dash|ksh)\b[^\n<]*<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n\s*\1\s*(?:\n|$)/g)].map(match => match[2]);
 }
 
 /** JavaScript run inline: `node -e "…"`, `node -p '…'`, or a here-document fed to node. */
@@ -201,7 +204,7 @@ function scriptsRun(command: string): { path: string; python: boolean; awk?: boo
 /** What in a shell script a rule would ask about, or inline Python in it that writes, if anything. */
 function shellScriptWrites(text: string): string | undefined {
 	const ruled = matchRules(text);
-	if (ruled.decision !== "allow") return ruled.reason;
+	if (ruled.decision !== "allow") return ruled.dangerous ? `includes ${ruled.reason}` : ruled.reason;
 	for (const code of inlinePython(text)) {
 		const writes = pythonWrites(code);
 		if (writes) return `runs Python that ${writes}`;
@@ -225,6 +228,9 @@ function matchRules(command: string): RuleDecision {
 	return { decision: "allow" };
 }
 
+/** Words the shell reads before a command in a list or block: the program is the word after them. */
+const SHELL_KEYWORDS = new Set(["{", "!", "if", "then", "else", "elif", "do", "while", "until", "time"]);
+
 /** Words that run the command after them: their own options and arguments, then the program. */
 const LAUNCHERS = new Set(["timeout", "nohup", "env", "nice", "ionice", "stdbuf", "time", "command", "exec", "setsid", "sudo", "doas", "caffeinate", "unbuffer", "chronic", "xargs", "builtin"]);
 
@@ -233,7 +239,53 @@ const LAUNCHERS = new Set(["timeout", "nohup", "env", "nice", "ionice", "stdbuf"
  * has many ways to spell one command (r''m, r\m, $'\x72m', a program in a variable, quotes inside a
  * word): the rules read words as typed, so anything that may spell a program another way asks.
  */
+/**
+ * A here-document marker (<<EOF) inside quotes or a comment. The rules take one for a here-document and
+ * leave out the lines after it up to its end word, lines that the shell runs: so it asks.
+ */
+function hereDocMarkerHidden(command: string): boolean {
+	let quote: "'" | '"' | undefined;
+	let comment = false;
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		// Only what reads as a marker (<<EOF, <<'EOF'): a bare "<<" in a search pattern is fine.
+		const marker = () => /^<<-?\s*['"]?\w/.test(command.slice(i));
+		if (comment) {
+			if (c === "\n") comment = false;
+			else if (marker()) return true;
+			continue;
+		}
+		if (quote) {
+			if (c === "\\" && quote === '"') i++;
+			else if (c === quote) quote = undefined;
+			else if (marker()) return true;
+			continue;
+		}
+		if (c === "\\") {
+			i++;
+			continue;
+		}
+		if (c === "'" || c === '"') quote = c;
+		else if (c === "#" && (i === 0 || /\s/.test(command[i - 1]))) comment = true;
+		else if (command.startsWith("<<", i)) {
+			// A real one: its body (which may hold quotes of any kind) is skipped up to its end word.
+			const marker = /^<<-?\s*(['"]?)(\w+)\1/.exec(command.slice(i));
+			if (!marker) continue;
+			const lineEnd = command.indexOf("\n", i);
+			if (lineEnd === -1) return false;
+			const end = new RegExp(String.raw`\n\s*${marker[2]}\s*(?=\n|$)`).exec(command.slice(lineEnd));
+			if (!end) return false;
+			// The rest of the marker's line is still shell; scan it, then jump past the body.
+			const rest = command.slice(i + marker[0].length, lineEnd);
+			if (hereDocMarkerHidden(rest)) return true;
+			i = lineEnd + end.index + end[0].length - 1;
+		}
+	}
+	return false;
+}
+
 export function unreadableShell(command: string): string | undefined {
+	if (hereDocMarkerHidden(command)) return "a here-document marker (<<) sits inside quotes or a comment";
 	// With its end word unquoted (<<EOF, not <<'EOF'), a here-document runs the $(…) and backticks in it.
 	for (const match of command.matchAll(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n([\s\S]*?)\n\s*\2\s*(?=\n|$)/g)) {
 		if (match[1] === "" && /\$\(|\x60/.test(match[3])) return "its here-document runs commands ($(…) or backticks)";
@@ -303,11 +355,13 @@ export function unreadableShell(command: string): string | undefined {
 			i++;
 			while (i < segment.length && (/^-/.test(segment[i]) || /^\d+[smhd]?$/.test(segment[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(segment[i]))) i++;
 		}
+		// After {, ! and the shell's keywords (then, do…), the next word is the program.
+		while (i < segment.length && SHELL_KEYWORDS.has(segment[i])) i++;
 		const program = segment[i];
-		if (program === undefined || /^[<>]/.test(program) || program === "{" || program === "}" || program === "!") continue;
+		if (program === undefined || /^[<>]/.test(program) || program === "}") continue;
 		if (program.includes("$")) return "its program is chosen by a variable";
 		// A plain name or path, or one quoted whole ("rm"): anything else may spell a program another way.
-		if (!/^(\\?[\w./~+:@%,-]+|"[\w./~+:@%,-]+"|'[\w./~+:@%,-]+')$/.test(program)) return "its program name is written in a way the rules can't read";
+		if (!/^(\\?[\w./~+:@%,-]+|"[\w./~+:@%,-]+"|'[\w./~+:@%,-]+'|\[\[?)$/.test(program)) return "its program name is written in a way the rules can't read";
 	}
 	return undefined;
 }

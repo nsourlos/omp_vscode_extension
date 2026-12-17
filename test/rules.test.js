@@ -185,3 +185,27 @@ test("a quoted #, backticks and an unquoted here-document's commands don't get p
 		assert.deepEqual(decide(command), { decision: "allow" }, command);
 	}
 });
+
+test("a here-document marker in quotes or a comment, a disguised program after a keyword, ssh and its kind, other shells' here-documents and >&file ask", () => {
+	for (const command of [
+		"echo '<<EOF'\nrm -rf ~\nEOF",
+		"# <<EOF\nrm -rf ~\nEOF",
+		"{ r''m -rf build; }",
+		"if true; then r''m -rf ~; fi",
+		"! r''m x",
+		"ssh prod 'rm -rf /var/www'",
+		'ssh host "git push -f origin main"',
+		"watch 'ls'",
+		"script -c 'rm x' /dev/null",
+		"tmux new -d 'x'",
+		"/bin/sh <<'EOF'\nrm -rf build\nEOF",
+		"dash <<'EOF'\nrm -rf ~\nEOF",
+		"echo pwned >& ~/.bashrc",
+		"cat a >&src/index.ts",
+	]) {
+		assert.equal(decide(command).decision, "ask", command);
+	}
+	for (const command of ["cmd 2>&1 | tail", "echo a >&2", "python3 - <<'EOF'\nprint(\"it's fine\")\nEOF", "cat <<'EOF'\ndon't worry\nEOF", "if [ -f a ]; then cat a; fi", "if [[ -n $X ]]; then echo y; fi", "{ ls; pwd; }", 'grep -c "<<" file.md']) {
+		assert.deepEqual(decide(command), { decision: "allow" }, command);
+	}
+});
