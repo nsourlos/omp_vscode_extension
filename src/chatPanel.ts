@@ -238,6 +238,7 @@ function chatHtml(webview: vscode.Webview, media: vscode.Uri, markdown: vscode.U
     <button id="attach" class="secondary" title="Attach files. You can also hold Shift and drop files here, or paste an image." aria-label="Attach files">+</button>
     <span id="status">Not started</span>
     <span id="usage"></span>
+    <button id="mode" class="secondary" aria-haspopup="menu" title="What runs without asking (Shift+Tab in the input switches)">Always ask</button>
     <button id="stop" class="secondary" hidden>Stop</button>
     <button id="send">Send</button>
   </div>

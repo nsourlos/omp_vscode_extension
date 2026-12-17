@@ -8,6 +8,8 @@
 //   {"elicitUrl": "<url>"}          send a URL-mode elicitation
 //   {"permission": "<command>"}     ask permission to run a shell command ("toolCallId" ties it to a tool_call)
 //   {"approve": "<tool>\n<details>"} send omp's "Allow tool" approval prompt
+//   {"toolPermission": {"toolName", "path"}}  ask permission for omp's edit, delete or move tool
+//   {"approveChoices": {"message", "choices"}}  an "Allow tool" prompt with omp's remember choices
 //   {"say": "<text>"}               stream a message chunk
 //   {"update": {...}}               send this session/update as is (e.g. a tool_call)
 //   {"nameOnRename": "<title>"}     the next "/rename" names the chat this
@@ -178,6 +180,25 @@ async function runSteps(steps) {
 				options: PERMISSION_OPTIONS,
 			});
 			record({ event: "permission", result: reply.result });
+		} else if (step.toolPermission) {
+			// omp 19 asks before its edit, delete and move tools too, naming the tool.
+			const { toolName, path } = step.toolPermission;
+			const reply = await request("session/request_permission", {
+				sessionId,
+				toolCall: { toolCallId: `call-${nextId}`, toolName, title: `${toolName} ${path}`, kind: toolName === "delete" ? "delete" : "edit", rawInput: { path } },
+				options: PERMISSION_OPTIONS,
+			});
+			record({ event: "permission", toolName, result: reply.result });
+		} else if (step.approveChoices) {
+			// As omp asks in its strictest mode: choices that remember a file or folder.
+			const { message, choices } = step.approveChoices;
+			const reply = await request("elicitation/create", {
+				sessionId,
+				mode: "form",
+				message: `Allow tool: ${message}`,
+				requestedSchema: { type: "object", properties: { value: { type: "string", enum: choices } }, required: ["value"] },
+			});
+			record({ event: "approve", result: reply.result });
 		} else if (step.approve) {
 			const reply = await request("elicitation/create", {
 				sessionId,
@@ -255,7 +276,7 @@ async function handle(message) {
 			return send({ id: message.id, result: { protocolVersion: 1 } });
 		case "session/new": {
 			const servers = message.params.mcpServers ?? [];
-			record({ event: "session/new", cwd: message.params.cwd, mcpServers: servers.map(server => server.name) });
+			record({ event: "session/new", cwd: message.params.cwd, mcpServers: servers.map(server => server.name), args });
 			if (exitOnNew) {
 				process.stderr.write(`${exitOnNew}\n`);
 				process.exit(1);

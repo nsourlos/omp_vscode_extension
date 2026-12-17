@@ -8,6 +8,7 @@
 	const input = document.getElementById("input");
 	const sendButton = document.getElementById("send");
 	const stopButton = document.getElementById("stop");
+	const modeButton = document.getElementById("mode");
 	const statusEl = document.getElementById("status");
 	const usageEl = document.getElementById("usage");
 	const settingsEl = document.getElementById("settings");
@@ -1167,9 +1168,73 @@
 
 	function onAutoAllowed(msg) {
 		const tool = tools.get(msg.toolCallId);
-		const why = msg.inFolder ? "it only reads inside this folder" : "you always allow reading in this chat";
+		const why = msg.mode === "auto" ? "Auto mode" : msg.inFolder ? "it only reads inside this folder" : "you always allow reading in this chat";
 		if (tool) tool.card.insertBefore(el("div", "tool-note", `Allowed automatically: ${why}`), tool.details);
 	}
+
+	// ---------- approval mode ----------
+	// What runs without asking (src/controller.ts APPROVAL_MODES): picked from the button next to Send,
+	// or with Shift+Tab in the input. Each tab starts in Always ask.
+	const MODES = [
+		{ id: "always-ask", label: "Always ask", hint: "Only reading runs on its own. Every file change and command asks." },
+		{ id: "ask-remember", label: "Ask and remember", hint: "Reading files asks too, and can remember a file or folder (this session or always). Every file change and command asks." },
+		{ id: "write", label: "Write", hint: "File changes run too, each still shown as a diff to accept. Commands and code ask." },
+		{ id: "auto", label: "Auto", hint: "Commands and code run too, except what the rules ask about (deleting, git push, cluster changes, Python that writes files…). File changes still show as a diff." },
+	];
+	let mode = "always-ask";
+	let modeMenu = null;
+
+	function showMode(id) {
+		const found = MODES.find(m => m.id === id);
+		if (!found) return;
+		mode = id;
+		modeButton.textContent = `${found.label} ▾`;
+		modeButton.dataset.mode = id;
+		modeButton.title = `${found.label}: ${found.hint} (Shift+Tab in the input switches)`;
+		modeMenu?.remove();
+		modeMenu = null;
+	}
+
+	function pickMode(id) {
+		showMode(id);
+		vscode.postMessage({ type: "setMode", mode: id });
+	}
+
+	function toggleModeMenu() {
+		if (modeMenu) {
+			modeMenu.remove();
+			modeMenu = null;
+			return;
+		}
+		modeMenu = document.body.appendChild(el("div", "mode-menu"));
+		modeMenu.setAttribute("role", "menu");
+		for (const option of MODES) {
+			const item = modeMenu.appendChild(el("button", option.id === mode ? "mode-item current" : "mode-item"));
+			item.setAttribute("role", "menuitem");
+			item.appendChild(el("strong", "", option.label));
+			item.appendChild(el("span", "mode-hint", option.hint));
+			item.addEventListener("click", () => pickMode(option.id));
+		}
+		const box = modeButton.getBoundingClientRect();
+		modeMenu.style.bottom = `${window.innerHeight - box.top + 4}px`;
+		modeMenu.style.right = `${Math.max(8, window.innerWidth - box.right)}px`;
+		modeMenu.querySelector(".current")?.focus();
+	}
+
+	modeButton.addEventListener("click", toggleModeMenu);
+	document.addEventListener("click", event => {
+		if (modeMenu && !modeMenu.contains(event.target) && event.target !== modeButton) {
+			modeMenu.remove();
+			modeMenu = null;
+		}
+	});
+	document.addEventListener("keydown", event => {
+		if (event.key === "Escape" && modeMenu) {
+			modeMenu.remove();
+			modeMenu = null;
+			modeButton.focus();
+		}
+	});
 
 	function onApproval(msg) {
 		const browser = msg.toolName === "browser";
@@ -1190,8 +1255,12 @@
 		}
 		addWarning(node, msg.warning);
 		const buttons = node.appendChild(el("div", "buttons"));
-		buttons.appendChild(el("button", "", "Approve")).addEventListener("click", () => respond(msg.requestId, "Approve", "Approved"));
-		buttons.appendChild(el("button", "reject", "Deny")).addEventListener("click", () => respond(msg.requestId, "Deny", "Denied"));
+		// omp's own choices, in its strictest mode: remember a file or folder, for this session or always.
+		const choices = Array.isArray(msg.choices) && msg.choices.length ? msg.choices : ["Approve", "Deny"];
+		for (const choice of choices) {
+			const label = choice === "Approve" ? "Approved" : choice === "Deny" ? "Denied" : choice;
+			buttons.appendChild(el("button", choice === "Deny" ? "reject" : "", choice)).addEventListener("click", () => respond(msg.requestId, choice, label));
+		}
 		finishCard(node);
 	}
 
@@ -1468,6 +1537,7 @@
 			case "update": return onUpdate(msg.update);
 			case "permission": return onPermission(msg);
 			case "autoAllowed": return onAutoAllowed(msg);
+			case "mode": return showMode(msg.mode);
 			case "approval": return onApproval(msg);
 			case "question": return onQuestion(msg);
 			case "resolved": return markResolved(msg.requestId, msg.label);
@@ -1763,6 +1833,12 @@
 	input.addEventListener("keydown", event => {
 		if (event.isComposing) return;
 		if (suggestionKey(event)) return;
+		if (event.key === "Tab" && event.shiftKey) {
+			event.preventDefault();
+			const next = MODES[(MODES.findIndex(m => m.id === mode) + 1) % MODES.length];
+			pickMode(next.id);
+			return;
+		}
 		if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			send();

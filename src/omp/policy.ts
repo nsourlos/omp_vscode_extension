@@ -171,8 +171,8 @@ export function commandParts(command: string): { name: string; readOnly: boolean
 }
 
 /** Folders and files of keys, tokens and passwords: reading one always asks, wherever it is. */
-const SENSITIVE_FOLDER = /(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.password-store|\.config\/(gh|gcloud)|Library\/Keychains)(\/|$)/i;
-const SENSITIVE_FILE =
+export const SENSITIVE_FOLDER = /(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.password-store|\.config\/(gh|gcloud)|Library\/Keychains)(\/|$)/i;
+export const SENSITIVE_FILE =
 	/(^|\/)(\.env(\.(?!(example|sample|template|dist)$)[^/]+)?|[^/]*\.(pem|key|p12|pfx|keychain-db)|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.git-credentials)$/i;
 /** In a word bash expands (a glob or brace), anything that might match one of those, or a hidden file. */
 const MAYBE_SENSITIVE = /\.(env|ssh|aws|gnupg|kube|docker|azure|netrc|npmrc|pypirc|pem|key|p12|pfx)|id_|credential|keychain|password|(^|\/)\.[^/]*[*?[{]/i;

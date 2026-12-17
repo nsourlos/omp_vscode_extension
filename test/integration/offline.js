@@ -1481,6 +1481,66 @@ exports.run = async function run() {
 			session.panel.dispose();
 		},
 
+		async "the mode decides what runs without asking; dangerous commands ask in every mode; edits are left to the diff review"() {
+			const session = await newSession();
+			const posts = postsOf(session.panel);
+			session.panel.setChatTitle("Modes"); // named: no "/rename" after a turn
+			const logged = fakeLog().length;
+			const answers = () => fakeLog().slice(logged);
+			const lastAnswer = event => answers().filter(e => e.event === event).at(-1).result;
+			/** Run the steps, answer the card they raise, and check its warning. */
+			const asks = async (step, warning, answer) => {
+				const shown = posts.length;
+				const turn = session.controller.send(steps(step));
+				const card = await waitFor(() => posts.slice(shown).find(m => m.type === "permission" || m.type === "approval"), `a card for ${JSON.stringify(step)}`);
+				if (warning) assert.match(card.warning ?? "", warning, JSON.stringify(step));
+				if (card.type === "approval") session.panel.receive({ type: "respond", requestId: card.requestId, value: answer ?? "Deny", label: answer ?? "Denied" });
+				else respond(session.panel, card, answer ?? "reject_once", "Reject");
+				await turn;
+				return card;
+			};
+			const readChoices = ["Approve Directory: ~/proj", "Always Approve Directory: ~/proj", "Approve Once", "Deny"];
+
+			await asks({ permission: "ls" }); // reads in the folder ask in these tests (omp.autoAllowReadsInFolder off)
+			const started = fakeLog().filter(e => e.event === "session/new").at(-1);
+			assert.deepEqual(started.args.slice(started.args.indexOf("--approval-mode"), started.args.indexOf("--approval-mode") + 2), ["--approval-mode", "always-ask-cached"], "omp asks the extension about everything");
+			assert.equal(session.controller.mode, "always-ask", "a tab starts in Always ask");
+
+			// Always ask: omp's question before reading a file is answered for it; an edit is left to the diff review.
+			await session.controller.send(steps({ approveChoices: { message: "read\nFile: a.txt", choices: readChoices } }, { toolPermission: { toolName: "edit", path: "a.txt" } }));
+			assert.equal(lastAnswer("approve").content.value, "Approve Once");
+			assert.equal(lastAnswer("permission").outcome.optionId, "allow_once");
+			// A dangerous command asks, marked so, in every mode.
+			await asks({ permission: "git push -f origin main" }, /^Dangerous: a forced git push/);
+
+			// Ask and remember: reading asks, with omp's choices to remember.
+			session.panel.receive({ type: "setMode", mode: "ask-remember" });
+			const readCard = await asks({ approveChoices: { message: "read\nFile: a.txt", choices: readChoices } }, undefined, "Approve Directory: ~/proj");
+			assert.deepEqual(readCard.choices, readChoices);
+			assert.equal(lastAnswer("approve").content.value, "Approve Directory: ~/proj");
+
+			// Auto: commands run, except what the rules ask about; a delete asks, with no diff to review.
+			session.panel.receive({ type: "setMode", mode: "auto" });
+			assert.equal(posts.filter(m => m.type === "mode").at(-1).mode, "auto");
+			await session.controller.send(steps({ permission: "pytest -q" }));
+			assert.equal(lastAnswer("permission").outcome.optionId, "allow_once");
+			assert.equal(posts.filter(m => m.type === "autoAllowed").at(-1).mode, "auto");
+			await asks({ permission: "rm -rf build" }, /^Asks even in Auto mode: deletes, moves, copies/);
+			await asks({ permission: "git push origin main" }, /^Asks even in Auto mode: a git command that changes/);
+			await asks({ permission: "rm -rf ~" }, /^Dangerous: deleting your home folder/);
+			await asks({ toolPermission: { toolName: "delete", path: "a.txt" } }, /^Asks even in Auto mode: deletes a file/);
+			await asks({ approve: "eval\nopen('out.txt', 'w').write('x')" }, /^Asks even in Auto mode: code that opens a file for writing/);
+			await session.controller.send(steps({ approve: "eval\nprint(1)" }));
+			assert.equal(lastAnswer("approve").content.value, "Approve", "code that only prints runs");
+
+			// Write: other tools run; commands and code still ask.
+			session.panel.receive({ type: "setMode", mode: "write" });
+			await session.controller.send(steps({ approve: "todo\nupdate the list" }));
+			assert.equal(lastAnswer("approve").content.value, "Approve");
+			await asks({ permission: "pytest -q" }, undefined, "allow_once");
+			session.panel.dispose();
+		},
+
 		async "@ suggests the project's files and folders, and attaches the ones a message mentions"() {
 			const session = await newSession();
 			const notes = notificationsOf(session.panel);
